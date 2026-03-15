@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mods version="2026-03-15">
+  <mod id="0000156">
+    <s_name><![CDATA[Princess &amp; Persia]]></s_name>
+    <i_number>156</i_number>
+    <s_number>0000156</s_number>
+    <i_creation_year>2015</i_creation_year>
+    <i_pop_version>1</i_pop_version>
+    <s_description><![CDATA[Play as a princess! It&#039;s fun.]]></s_description>
+    <i_starting_minutes>60</i_starting_minutes>
+    <i_author1_id>225</i_author1_id>
+    <s_author1_name><![CDATA[Clive Dent (jeminacek)]]></s_author1_name>
+    <i_author1_type>1</i_author1_type>
+    <i_author2_id>226</i_author2_id>
+    <s_author2_name>Co Author</s_author2_name>
+    <i_author2_type>2</i_author2_type>
+    <i_altered_graphics>1</i_altered_graphics>
+    <i_altered_audio>0</i_altered_audio>
+    <s_executable_sdlpop></s_executable_sdlpop>
+    <s_cheat_code>megahit</s_cheat_code>
+    <f_enjoyment>4.67</f_enjoyment>
+    <f_difficulty>2.5</f_difficulty>
+    <i_levels_changed>14</i_levels_changed>
+    <i_screenshots>2</i_screenshots>
+    <tags>
+      <tag id="5">custom-story</tag>
+      <tag id="17">unaltered-levels</tag>
+    </tags>
+  </mod>
+  <mod id="0000047">
+    <s_name>Classic Pack</s_name>
+    <i_creation_year>2004</i_creation_year>
+    <i_pop_version>1</i_pop_version>
+    <s_description>Minimal test mod.</s_description>
+    <i_starting_minutes>60</i_starting_minutes>
+    <i_author1_id>100</i_author1_id>
+    <s_author1_name>Example Author</s_author1_name>
+    <i_author1_type>1</i_author1_type>
+    <i_author2_id>100</i_author2_id>
+    <s_author2_name>Example Author Alt</s_author2_name>
+    <i_author2_type>2</i_author2_type>
+    <i_altered_graphics>0</i_altered_graphics>
+    <i_altered_audio>1</i_altered_audio>
+    <s_cheat_code></s_cheat_code>
+    <f_enjoyment>3.5</f_enjoyment>
+    <f_difficulty>1.0</f_difficulty>
+    <i_levels_changed>4</i_levels_changed>
+    <i_screenshots>0</i_screenshots>
+    <tags>
+      <tag id="3">classic</tag>
+    </tags>
+  </mod>
+</mods>

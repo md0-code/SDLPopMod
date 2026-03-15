@@ -1,0 +1,5 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@
++# SDLPopMod integration patch placeholder.
++# Phase 1 delivers the standalone data-layer project only.

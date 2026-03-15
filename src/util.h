@@ -1,0 +1,23 @@
+#ifndef SDLPOPMOD_UTIL_H
+#define SDLPOPMOD_UTIL_H
+
+#include <stddef.h>
+
+char *util_strdup(const char *value);
+char *util_strndup(const char *value, size_t n);
+char *util_path_join(const char *left, const char *right);
+char *util_parent_dir(const char *path);
+int util_mkdir_p(const char *path);
+int util_file_exists(const char *path);
+long long util_file_size(const char *path);
+char *util_read_file(const char *path, size_t *size_out);
+int util_write_file(const char *path, const char *data, size_t size);
+char *util_trim(char *value);
+char *util_iso8601_now(void);
+char *util_resolve_data_dir(const char *override_dir);
+int util_copy_file(const char *src, const char *dst);
+int util_remove_tree(const char *path);
+int util_move_children_up_if_single_root(const char *dir);
+char *util_shell_quote(const char *value);
+
+#endif
