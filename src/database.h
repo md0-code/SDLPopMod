@@ -14,7 +14,6 @@ typedef enum {
 typedef struct {
     const char *search;
     int downloaded_only;
-    int pop_version;
     DbModSort sort;
 } DbModQuery;
 

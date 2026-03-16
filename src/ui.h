@@ -6,6 +6,7 @@
 typedef struct {
     int (*refresh_catalog)(void *userdata);
     int (*download_mod)(const char *mod_id, void *userdata);
+    const char *data_dir;
     void *userdata;
 } UICallbacks;
 

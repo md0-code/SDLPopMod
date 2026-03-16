@@ -105,6 +105,7 @@ static void test_database_upsert(void) {
     ASSERT_TRUE(db_open(data_dir) == 0);
     ASSERT_TRUE(db_migrate() == 0);
     ASSERT_TRUE(scraper_parse_mods_xml(xml, &mods, &count) == 0);
+    mods[1].pop_version = 2;
     ASSERT_TRUE(db_upsert_mods(mods, count, "2026-03-15T00:00:00Z") == 0);
     ASSERT_TRUE(db_set_setting("active_mod_id", "0000156") == 0);
     {
@@ -119,6 +120,7 @@ static void test_database_upsert(void) {
         ASSERT_STREQ(mod.name, "Princess & Persia");
         ASSERT_TRUE(mod.n_screenshots == 2);
         mod_metadata_free(&mod);
+        ASSERT_TRUE(db_get_mod("0000047", &mod) != 0);
 
         memset(&query, 0, sizeof(query));
         query.search = "Princess";

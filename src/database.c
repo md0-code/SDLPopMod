@@ -54,6 +54,8 @@ int db_open(const char *data_dir) {
         return -1;
     }
 
+    sqlite3_busy_timeout(g_db, 5000);
+
     if (exec_sql("PRAGMA journal_mode=WAL;") != 0 ||
         exec_sql("PRAGMA foreign_keys=ON;") != 0) {
         db_close();
@@ -125,7 +127,8 @@ int db_migrate(void) {
         ");"
         "INSERT INTO settings(key, value)"
         " SELECT 'schema_version', '1'"
-        " WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='schema_version');");
+        " WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='schema_version');"
+        "DELETE FROM mods WHERE pop_version <> 1;");
 }
 
 static int bind_text(sqlite3_stmt *stmt, int index, const char *value) {
@@ -199,6 +202,9 @@ int db_upsert_mods(const ModMetadata *mods, int count, const char *xml_fetched_a
 
     for (i = 0; i < count; ++i) {
         const ModMetadata *mod = &mods[i];
+        if (mod->pop_version != 1) {
+            continue;
+        }
         sqlite3_reset(mod_stmt);
         sqlite3_clear_bindings(mod_stmt);
         bind_text(mod_stmt, 1, mod->id);
@@ -443,7 +449,6 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
                  "OR EXISTS (SELECT 1 FROM authors a WHERE a.mod_id = m.id AND a.author_name LIKE ? COLLATE NOCASE) "
                  "OR EXISTS (SELECT 1 FROM tags t WHERE t.mod_id = m.id AND t.tag_name LIKE ? COLLATE NOCASE)) "
                  "AND (? = 0 OR m.is_downloaded = 2) "
-                 "AND (? = 0 OR m.pop_version = ?) "
                  "ORDER BY %s;",
                  order_by);
         if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -458,8 +463,6 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
     bind_text(stmt, 4, search_value);
     bind_text(stmt, 5, search_value);
     sqlite3_bind_int(stmt, 6, query->downloaded_only ? 1 : 0);
-    sqlite3_bind_int(stmt, 7, query->pop_version);
-    sqlite3_bind_int(stmt, 8, query->pop_version);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         DbModBrowseEntry *next_entries;

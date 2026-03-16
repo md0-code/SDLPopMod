@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include "database.h"
+#include "scraper.h"
 #include "util.h"
 
 #include <SDL.h>
@@ -34,15 +35,21 @@ typedef struct {
     int scroll_row;
     int running;
     int play_requested;
-    int needs_reload;
     int downloaded_only;
-    int pop_version;
     DbModSort sort;
     char search[128];
     char status[256];
     TextureCacheEntry textures[32];
     unsigned int texture_stamp;
     SDL_GameController *controller;
+    SDL_mutex *download_mutex;
+    SDL_cond *download_cond;
+    SDL_Thread *download_thread;
+    int download_stop;
+    int download_refresh_needed;
+    char queued_mod_ids[32][32];
+    int queued_mod_count;
+    char active_download_mod_id[32];
 } UIState;
 
 static UIState g_ui;
@@ -97,6 +104,44 @@ static SDL_Color ui_color(unsigned char r, unsigned char g, unsigned char b) {
     return c;
 }
 
+static int ui_max_int(int a, int b) {
+    return a > b ? a : b;
+}
+
+static int ui_min_int(int a, int b) {
+    return a < b ? a : b;
+}
+
+static int ui_scale_unit(void) {
+    int drawable_w = 0;
+    int drawable_h = 0;
+    int window_w = 0;
+    int window_h = 0;
+    int dpi_scale = 1;
+    int size_scale = 1;
+
+    SDL_GetRendererOutputSize(g_ui.renderer, &drawable_w, &drawable_h);
+    SDL_GetWindowSize(g_ui.window, &window_w, &window_h);
+
+    if (window_w > 0 && window_h > 0) {
+        dpi_scale = ui_max_int((drawable_w + window_w - 1) / window_w,
+                               (drawable_h + window_h - 1) / window_h);
+    }
+
+    if (drawable_w >= 1800 || drawable_h >= 1080) {
+        size_scale = 2;
+    }
+    if (drawable_w >= 3000 || drawable_h >= 1800) {
+        size_scale = 3;
+    }
+
+    return ui_max_int(1, ui_max_int(dpi_scale, size_scale));
+}
+
+static int ui_px(int value, int scale) {
+    return value * scale;
+}
+
 static void ui_fill_rect(SDL_Renderer *renderer, const SDL_Rect *rect, SDL_Color color) {
     SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
     SDL_RenderFillRect(renderer, rect);
@@ -105,6 +150,31 @@ static void ui_fill_rect(SDL_Renderer *renderer, const SDL_Rect *rect, SDL_Color
 static void ui_draw_rect(SDL_Renderer *renderer, const SDL_Rect *rect, SDL_Color color) {
     SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
     SDL_RenderDrawRect(renderer, rect);
+}
+
+static void ui_render_texture_fit(SDL_Texture *texture, const SDL_Rect *box) {
+    int tex_w = 0;
+    int tex_h = 0;
+    SDL_Rect target = *box;
+
+    if (!texture || !box || box->w <= 0 || box->h <= 0) {
+        return;
+    }
+
+    if (SDL_QueryTexture(texture, NULL, NULL, &tex_w, &tex_h) != 0 || tex_w <= 0 || tex_h <= 0) {
+        SDL_RenderCopy(g_ui.renderer, texture, NULL, box);
+        return;
+    }
+
+    if ((long long)box->w * tex_h <= (long long)box->h * tex_w) {
+        target.h = (int)((long long)box->w * tex_h / tex_w);
+        target.y = box->y + (box->h - target.h) / 2;
+    } else {
+        target.w = (int)((long long)box->h * tex_w / tex_h);
+        target.x = box->x + (box->w - target.w) / 2;
+    }
+
+    SDL_RenderCopy(g_ui.renderer, texture, NULL, &target);
 }
 
 static void ui_draw_char(SDL_Renderer *renderer, int x, int y, char ch, int scale, SDL_Color color) {
@@ -118,7 +188,7 @@ static void ui_draw_char(SDL_Renderer *renderer, int x, int y, char ch, int scal
     for (row = 0; row < 8; ++row) {
         bits = font8x8_basic[(unsigned char)ch][row];
         for (col = 0; col < 8; ++col) {
-            if (bits & (1u << col)) {
+            if (bits & (1u << (7 - col))) {
                 SDL_Rect px = {x + col * scale, y + row * scale, scale, scale};
                 SDL_RenderFillRect(renderer, &px);
             }
@@ -203,16 +273,6 @@ static const char *sort_label(DbModSort sort) {
     }
 }
 
-static const char *pop_label(int pop_version) {
-    if (pop_version == 1) {
-        return "PoP1";
-    }
-    if (pop_version == 2) {
-        return "PoP2";
-    }
-    return "All";
-}
-
 static void ui_set_status(const char *text) {
     snprintf(g_ui.status, sizeof(g_ui.status), "%s", text ? text : "");
 }
@@ -277,7 +337,6 @@ static int ui_reload_mods(void) {
 
     query.search = g_ui.search;
     query.downloaded_only = g_ui.downloaded_only;
-    query.pop_version = g_ui.pop_version;
     query.sort = g_ui.sort;
 
     if (db_query_mods(&query, &mods, &count) != 0) {
@@ -300,6 +359,143 @@ static int ui_reload_mods(void) {
     ui_clear_textures();
     snprintf(g_ui.status, sizeof(g_ui.status), "%d mods loaded. Enter to play, D to download, F5 to refresh.", g_ui.mod_count);
     return 0;
+}
+
+static char *ui_screenshot_path_for_mod(const char *mod_id, int idx) {
+    char filename[32];
+    char *mods_dir = NULL;
+    char *mod_dir = NULL;
+    char *screens_dir = NULL;
+    char *path = NULL;
+
+    if (!g_ui.callbacks.data_dir || !mod_id || idx < 1) {
+        return NULL;
+    }
+
+    snprintf(filename, sizeof(filename), "%d.png", idx);
+    mods_dir = util_path_join(g_ui.callbacks.data_dir, "mods");
+    mod_dir = util_path_join(mods_dir, mod_id);
+    screens_dir = util_path_join(mod_dir, "screenshots");
+    path = util_path_join(screens_dir, filename);
+    free(mods_dir);
+    free(mod_dir);
+    free(screens_dir);
+    return path;
+}
+
+static void ui_refresh_local_screenshot_paths(void) {
+    int i;
+    for (i = 0; i < g_ui.mod_count; ++i) {
+        DbModBrowseEntry *entry = &g_ui.mods[i];
+        char *path;
+        if (entry->n_screenshots <= 0) {
+            continue;
+        }
+        if (entry->screenshot_path && *entry->screenshot_path && util_file_exists(entry->screenshot_path)) {
+            continue;
+        }
+        path = ui_screenshot_path_for_mod(entry->id, 1);
+        if (!path) {
+            continue;
+        }
+        if (util_file_exists(path)) {
+            free(entry->screenshot_path);
+            entry->screenshot_path = path;
+        } else {
+            free(path);
+        }
+    }
+}
+
+static int ui_is_mod_already_queued(const char *mod_id) {
+    int i;
+    if (strcmp(g_ui.active_download_mod_id, mod_id) == 0) {
+        return 1;
+    }
+    for (i = 0; i < g_ui.queued_mod_count; ++i) {
+        if (strcmp(g_ui.queued_mod_ids[i], mod_id) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int ui_download_worker(void *userdata) {
+    (void)userdata;
+    for (;;) {
+        char mod_id[32];
+        char *mods_dir = NULL;
+        char *mod_dir = NULL;
+        char *screens_dir = NULL;
+
+        SDL_LockMutex(g_ui.download_mutex);
+        while (!g_ui.download_stop && g_ui.queued_mod_count == 0) {
+            SDL_CondWait(g_ui.download_cond, g_ui.download_mutex);
+        }
+        if (g_ui.download_stop) {
+            SDL_UnlockMutex(g_ui.download_mutex);
+            break;
+        }
+
+        snprintf(mod_id, sizeof(mod_id), "%s", g_ui.queued_mod_ids[0]);
+        memmove(g_ui.queued_mod_ids, g_ui.queued_mod_ids + 1,
+                (size_t)(g_ui.queued_mod_count - 1) * sizeof(g_ui.queued_mod_ids[0]));
+        --g_ui.queued_mod_count;
+        snprintf(g_ui.active_download_mod_id, sizeof(g_ui.active_download_mod_id), "%s", mod_id);
+        SDL_UnlockMutex(g_ui.download_mutex);
+
+        mods_dir = util_path_join(g_ui.callbacks.data_dir, "mods");
+        mod_dir = util_path_join(mods_dir, mod_id);
+        screens_dir = util_path_join(mod_dir, "screenshots");
+        if (mods_dir && mod_dir && screens_dir) {
+            scraper_download_screenshots(mod_id, 1, screens_dir);
+        }
+        free(mods_dir);
+        free(mod_dir);
+        free(screens_dir);
+
+        SDL_LockMutex(g_ui.download_mutex);
+        g_ui.active_download_mod_id[0] = '\0';
+        g_ui.download_refresh_needed = 1;
+        SDL_UnlockMutex(g_ui.download_mutex);
+    }
+    return 0;
+}
+
+static void ui_queue_screenshot_download(const char *mod_id) {
+    if (!mod_id || !g_ui.download_mutex || !g_ui.download_cond || !g_ui.callbacks.data_dir) {
+        return;
+    }
+    SDL_LockMutex(g_ui.download_mutex);
+    if (!ui_is_mod_already_queued(mod_id) && g_ui.queued_mod_count < (int)(sizeof(g_ui.queued_mod_ids) / sizeof(g_ui.queued_mod_ids[0]))) {
+        snprintf(g_ui.queued_mod_ids[g_ui.queued_mod_count], sizeof(g_ui.queued_mod_ids[g_ui.queued_mod_count]), "%s", mod_id);
+        ++g_ui.queued_mod_count;
+        SDL_CondSignal(g_ui.download_cond);
+    }
+    SDL_UnlockMutex(g_ui.download_mutex);
+}
+
+static void ui_queue_visible_screenshots(int columns, int rows_per_page) {
+    int start_index;
+    int end_index;
+    int i;
+
+    if (g_ui.mod_count <= 0) {
+        return;
+    }
+
+    start_index = g_ui.scroll_row * columns;
+    end_index = start_index + rows_per_page * columns;
+    if (end_index > g_ui.mod_count) {
+        end_index = g_ui.mod_count;
+    }
+
+    for (i = start_index; i < end_index; ++i) {
+        DbModBrowseEntry *entry = &g_ui.mods[i];
+        if (entry->n_screenshots > 0 && (!entry->screenshot_path || !*entry->screenshot_path)) {
+            ui_queue_screenshot_download(entry->id);
+        }
+    }
 }
 
 static void ui_ensure_selection_visible(int columns, int rows_per_page) {
@@ -328,17 +524,6 @@ static void ui_ensure_selection_visible(int columns, int rows_per_page) {
 
 static void ui_cycle_sort(void) {
     g_ui.sort = (DbModSort)(((int)g_ui.sort + 1) % 5);
-    ui_reload_mods();
-}
-
-static void ui_cycle_pop_version(void) {
-    if (g_ui.pop_version == 0) {
-        g_ui.pop_version = 1;
-    } else if (g_ui.pop_version == 1) {
-        g_ui.pop_version = 2;
-    } else {
-        g_ui.pop_version = 0;
-    }
     ui_reload_mods();
 }
 
@@ -381,19 +566,25 @@ static int point_in_rect(int x, int y, const SDL_Rect *rect) {
 }
 
 static void ui_render_button(const UIButton *button, int hot) {
+    int scale = ui_scale_unit();
+    int text_scale = scale;
     SDL_Color fill = button->enabled ? (hot ? ui_color(169, 124, 66) : ui_color(108, 74, 38)) : ui_color(75, 75, 75);
     SDL_Color border = button->enabled ? ui_color(221, 190, 124) : ui_color(110, 110, 110);
     SDL_Color text = button->enabled ? ui_color(246, 228, 188) : ui_color(180, 180, 180);
     ui_fill_rect(g_ui.renderer, &button->rect, fill);
     ui_draw_rect(g_ui.renderer, &button->rect, border);
-    ui_draw_text_clipped(g_ui.renderer, button->rect.x + 8, button->rect.y + 8, button->rect.w - 16, button->label, 1, text);
+    ui_draw_text_clipped(g_ui.renderer, button->rect.x + ui_px(8, scale), button->rect.y + ui_px(8, scale),
+                         button->rect.w - ui_px(16, scale), button->label, text_scale, text);
 }
 
 static void ui_render_card(const DbModBrowseEntry *entry, const SDL_Rect *rect, int selected) {
+    int scale = ui_scale_unit();
+    int text_scale = scale;
     SDL_Color bg = selected ? ui_color(92, 66, 36) : ui_color(42, 46, 52);
     SDL_Color border = selected ? ui_color(239, 206, 135) : ui_color(97, 108, 120);
     SDL_Color text = ui_color(240, 231, 214);
-    SDL_Rect thumb = ui_rect(rect->x + 8, rect->y + 8, rect->w - 16, rect->h / 2);
+    SDL_Rect thumb = ui_rect(rect->x + ui_px(8, scale), rect->y + ui_px(8, scale),
+                             rect->w - ui_px(16, scale), rect->h / 2);
     SDL_Texture *tex = ui_get_texture(entry->screenshot_path);
     char meta[64];
 
@@ -402,110 +593,159 @@ static void ui_render_card(const DbModBrowseEntry *entry, const SDL_Rect *rect, 
 
     ui_fill_rect(g_ui.renderer, &thumb, ui_color(60, 64, 71));
     if (tex) {
-        SDL_RenderCopy(g_ui.renderer, tex, NULL, &thumb);
+        ui_render_texture_fit(tex, &thumb);
     } else {
         int x;
-        for (x = 0; x < thumb.w; x += 16) {
+        for (x = 0; x < thumb.w; x += ui_px(16, scale)) {
             SDL_SetRenderDrawColor(g_ui.renderer, 78, 84, 92, 255);
             SDL_RenderDrawLine(g_ui.renderer, thumb.x + x, thumb.y, thumb.x, thumb.y + x);
         }
-        ui_draw_text(g_ui.renderer, thumb.x + 8, thumb.y + 8, "NO SHOT", 1, ui_color(197, 197, 197));
+        ui_draw_text(g_ui.renderer, thumb.x + ui_px(8, scale), thumb.y + ui_px(8, scale), "NO SHOT", text_scale,
+                     ui_color(197, 197, 197));
     }
 
-    ui_draw_text_clipped(g_ui.renderer, rect->x + 8, rect->y + rect->h / 2 + 12, rect->w - 16, entry->name, 1, text);
+    ui_draw_text_clipped(g_ui.renderer, rect->x + ui_px(8, scale), rect->y + rect->h / 2 + ui_px(12, scale),
+                         rect->w - ui_px(16, scale), entry->name, text_scale, text);
     snprintf(meta, sizeof(meta), "%d  %dlv  %s", entry->creation_year, entry->levels_changed, entry->is_downloaded == 2 ? "READY" : "REMOTE");
-    ui_draw_text_clipped(g_ui.renderer, rect->x + 8, rect->y + rect->h / 2 + 28, rect->w - 16, meta, 1, ui_color(209, 183, 124));
-    ui_draw_text_clipped(g_ui.renderer, rect->x + 8, rect->y + rect->h / 2 + 44, rect->w - 16, entry->authors, 1, ui_color(183, 198, 213));
+    ui_draw_text_clipped(g_ui.renderer, rect->x + ui_px(8, scale), rect->y + rect->h / 2 + ui_px(28, scale),
+                         rect->w - ui_px(16, scale), meta, text_scale, ui_color(209, 183, 124));
+    ui_draw_text_clipped(g_ui.renderer, rect->x + ui_px(8, scale), rect->y + rect->h / 2 + ui_px(44, scale),
+                         rect->w - ui_px(16, scale), entry->authors, text_scale, ui_color(183, 198, 213));
 }
 
 static void ui_render_detail(const DbModBrowseEntry *entry, const SDL_Rect *pane) {
+    int scale = ui_scale_unit();
+    int small_text_scale = scale;
+    int title_scale = scale * 2;
     char lines[8][160];
     char meta[160];
     int line_count;
-    SDL_Rect hero = ui_rect(pane->x + 12, pane->y + 12, pane->w - 24, 180);
+    SDL_Rect hero = ui_rect(pane->x + ui_px(12, scale), pane->y + ui_px(12, scale),
+                            pane->w - ui_px(24, scale), ui_px(180, scale));
     SDL_Texture *tex = ui_get_texture(entry->screenshot_path);
 
     ui_fill_rect(g_ui.renderer, pane, ui_color(29, 31, 35));
     ui_draw_rect(g_ui.renderer, pane, ui_color(142, 120, 80));
     ui_fill_rect(g_ui.renderer, &hero, ui_color(61, 67, 76));
     if (tex) {
-        SDL_RenderCopy(g_ui.renderer, tex, NULL, &hero);
+        ui_render_texture_fit(tex, &hero);
     } else {
-        ui_draw_text(g_ui.renderer, hero.x + 16, hero.y + 16, "SCREENSHOT PENDING", 1, ui_color(202, 202, 202));
+        ui_draw_text(g_ui.renderer, hero.x + ui_px(16, scale), hero.y + ui_px(16, scale), "SCREENSHOT PENDING",
+                     small_text_scale, ui_color(202, 202, 202));
     }
 
-    ui_draw_text_clipped(g_ui.renderer, pane->x + 12, pane->y + 208, pane->w - 24, entry->name, 2, ui_color(246, 231, 200));
+    ui_draw_text_clipped(g_ui.renderer, pane->x + ui_px(12, scale), pane->y + ui_px(208, scale),
+                         pane->w - ui_px(24, scale), entry->name, title_scale, ui_color(246, 231, 200));
     snprintf(meta, sizeof(meta), "Author: %s", entry->authors && *entry->authors ? entry->authors : "Unknown");
-    ui_draw_text_clipped(g_ui.renderer, pane->x + 12, pane->y + 230, pane->w - 24, meta, 1, ui_color(188, 210, 233));
+    ui_draw_text_clipped(g_ui.renderer, pane->x + ui_px(12, scale), pane->y + ui_px(230, scale),
+                         pane->w - ui_px(24, scale), meta, small_text_scale, ui_color(188, 210, 233));
     snprintf(meta, sizeof(meta), "Tags: %s", entry->tags && *entry->tags ? entry->tags : "none");
-    ui_draw_text_clipped(g_ui.renderer, pane->x + 12, pane->y + 246, pane->w - 24, meta, 1, ui_color(210, 189, 135));
-    snprintf(meta, sizeof(meta), "Year %d  PoP%d  Levels %d  Rating %.2f  Played %d",
-             entry->creation_year, entry->pop_version, entry->levels_changed, entry->enjoyment_score, entry->play_count);
-    ui_draw_text_clipped(g_ui.renderer, pane->x + 12, pane->y + 262, pane->w - 24, meta, 1, ui_color(215, 215, 215));
+    ui_draw_text_clipped(g_ui.renderer, pane->x + ui_px(12, scale), pane->y + ui_px(246, scale),
+                         pane->w - ui_px(24, scale), meta, small_text_scale, ui_color(210, 189, 135));
+    snprintf(meta, sizeof(meta), "Year %d  Levels %d  Rating %.2f  Played %d",
+             entry->creation_year, entry->levels_changed, entry->enjoyment_score, entry->play_count);
+    ui_draw_text_clipped(g_ui.renderer, pane->x + ui_px(12, scale), pane->y + ui_px(262, scale),
+                         pane->w - ui_px(24, scale), meta, small_text_scale, ui_color(215, 215, 215));
 
     memset(lines, 0, sizeof(lines));
     line_count = ui_wrap_text(entry->description && *entry->description ? entry->description : "No description available.",
-                              (pane->w - 24) / 8, lines, 8);
+                              (pane->w - ui_px(24, scale)) / (8 * small_text_scale), lines, 8);
     for (int i = 0; i < line_count; ++i) {
-        ui_draw_text_clipped(g_ui.renderer, pane->x + 12, pane->y + 294 + i * 16, pane->w - 24, lines[i], 1, ui_color(236, 236, 236));
+        ui_draw_text_clipped(g_ui.renderer, pane->x + ui_px(12, scale), pane->y + ui_px(294, scale) + i * ui_px(16, scale),
+                             pane->w - ui_px(24, scale), lines[i], small_text_scale, ui_color(236, 236, 236));
     }
 }
 
 static void ui_render(void) {
     int width;
     int height;
+    int scale;
     int columns = 2;
-    int card_h = 180;
-    int grid_y = 92;
+    int card_h;
+    int grid_y;
     int grid_h;
     int rows_per_page;
     int left_w;
+    int top_bar_h;
+    int filter_bar_h;
+    int footer_h;
+    int gap;
+    int small_text_scale;
+    int title_text_scale;
+    int button_h;
+    int button_y;
+    int search_label_x;
+    int search_box_x;
+    int search_box_w;
     SDL_Rect top_bar;
     SDL_Rect filter_bar;
     SDL_Rect list_pane;
     SDL_Rect detail_pane;
-    UIButton buttons[5];
+    SDL_Rect search_box;
+    UIButton buttons[4];
     int button_count = 0;
     int i;
     int start_index;
     int end_index;
 
     SDL_GetRendererOutputSize(g_ui.renderer, &width, &height);
+    scale = ui_scale_unit();
+    gap = ui_px(12, scale);
+    top_bar_h = ui_px(44, scale);
+    filter_bar_h = ui_px(44, scale);
+    grid_y = ui_px(92, scale);
+    footer_h = ui_px(52, scale);
+    card_h = ui_px(180, scale);
+    button_h = ui_px(26, scale);
+    button_y = ui_px(52, scale);
+    small_text_scale = scale;
+    title_text_scale = scale * 2;
     left_w = width * 58 / 100;
-    grid_h = height - grid_y - 64;
-    rows_per_page = grid_h / (card_h + 12);
+    grid_h = height - grid_y - ui_px(64, scale);
+    rows_per_page = grid_h / (card_h + gap);
     if (rows_per_page < 1) {
         rows_per_page = 1;
     }
+    ui_refresh_local_screenshot_paths();
     ui_ensure_selection_visible(columns, rows_per_page);
+    ui_queue_visible_screenshots(columns, rows_per_page);
 
     SDL_SetRenderDrawColor(g_ui.renderer, 16, 19, 24, 255);
     SDL_RenderClear(g_ui.renderer);
 
-    top_bar = ui_rect(0, 0, width, 44);
-    filter_bar = ui_rect(0, 44, width, 44);
-    list_pane = ui_rect(12, grid_y, left_w - 18, height - grid_y - 52);
-    detail_pane = ui_rect(left_w + 6, grid_y, width - left_w - 18, height - grid_y - 52);
+    top_bar = ui_rect(0, 0, width, top_bar_h);
+    filter_bar = ui_rect(0, top_bar_h, width, filter_bar_h);
+    list_pane = ui_rect(gap, grid_y, left_w - ui_px(18, scale), height - grid_y - footer_h);
+    detail_pane = ui_rect(left_w + ui_px(6, scale), grid_y, width - left_w - ui_px(18, scale), height - grid_y - footer_h);
+    search_label_x = ui_px(408, scale);
+    search_box_x = ui_px(468, scale);
+    search_box_w = width - ui_px(600, scale);
+    if (search_box_w < ui_px(160, scale)) {
+        search_box_w = ui_px(160, scale);
+    }
+    search_box = ui_rect(search_box_x, button_y, search_box_w, button_h);
 
     ui_fill_rect(g_ui.renderer, &top_bar, ui_color(56, 39, 22));
     ui_fill_rect(g_ui.renderer, &filter_bar, ui_color(78, 60, 33));
-    ui_draw_text(g_ui.renderer, 16, 12, "MOD BROWSER", 2, ui_color(247, 227, 180));
-    ui_draw_text_clipped(g_ui.renderer, width - 340, 14, 324, g_ui.status, 1, ui_color(220, 220, 220));
+    ui_draw_text(g_ui.renderer, ui_px(16, scale), ui_px(12, scale), "MOD BROWSER", title_text_scale, ui_color(247, 227, 180));
+    ui_draw_text_clipped(g_ui.renderer, width - ui_px(340, scale), ui_px(14, scale), ui_px(324, scale), g_ui.status,
+                         small_text_scale, ui_color(220, 220, 220));
 
-    buttons[button_count++] = (UIButton){"Refresh", ui_rect(16, 52, 88, 26), 1};
-    buttons[button_count++] = (UIButton){g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(112, 52, 96, 26), 1};
-    buttons[button_count++] = (UIButton){sort_label(g_ui.sort), ui_rect(216, 52, 96, 26), 1};
-    buttons[button_count++] = (UIButton){pop_label(g_ui.pop_version), ui_rect(320, 52, 72, 26), 1};
+    buttons[button_count++] = (UIButton){"Refresh", ui_rect(ui_px(16, scale), button_y, ui_px(88, scale), button_h), 1};
+    buttons[button_count++] = (UIButton){g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(ui_px(112, scale), button_y, ui_px(96, scale), button_h), 1};
+    buttons[button_count++] = (UIButton){sort_label(g_ui.sort), ui_rect(ui_px(216, scale), button_y, ui_px(96, scale), button_h), 1};
     buttons[button_count++] = (UIButton){g_ui.mod_count > 0 && g_ui.mods[g_ui.selected].is_downloaded == 2 ? "Play" : "Download",
-                                         ui_rect(width - 120, 52, 96, 26), g_ui.mod_count > 0};
+                                         ui_rect(width - ui_px(120, scale), button_y, ui_px(96, scale), button_h), g_ui.mod_count > 0};
     for (i = 0; i < button_count; ++i) {
         ui_render_button(&buttons[i], g_ui.hovered_button == i);
     }
 
-    ui_draw_text(g_ui.renderer, 408, 59, "Search:", 1, ui_color(244, 232, 198));
-    ui_draw_rect(g_ui.renderer, &(SDL_Rect){468, 52, width - 600, 26}, ui_color(203, 177, 118));
-    ui_draw_text_clipped(g_ui.renderer, 476, 59, width - 616, g_ui.search[0] ? g_ui.search : "type to filter by name, author, tags", 1,
-                         g_ui.search[0] ? ui_color(250, 250, 250) : ui_color(170, 170, 170));
+    ui_draw_text(g_ui.renderer, search_label_x, ui_px(59, scale), "Search:", small_text_scale, ui_color(244, 232, 198));
+    ui_draw_rect(g_ui.renderer, &search_box, ui_color(203, 177, 118));
+    ui_draw_text_clipped(g_ui.renderer, search_box.x + ui_px(8, scale), search_box.y + ui_px(7, scale),
+                         search_box.w - ui_px(16, scale),
+                         g_ui.search[0] ? g_ui.search : "type to filter by name, author, tags",
+                         small_text_scale, g_ui.search[0] ? ui_color(250, 250, 250) : ui_color(170, 170, 170));
 
     ui_fill_rect(g_ui.renderer, &list_pane, ui_color(24, 27, 31));
     ui_draw_rect(g_ui.renderer, &list_pane, ui_color(109, 115, 122));
@@ -520,7 +760,6 @@ static void ui_render(void) {
         int visible_index = i - start_index;
         int col = visible_index % columns;
         int row = visible_index / columns;
-        int gap = 12;
         int card_w = (list_pane.w - gap * (columns + 1)) / columns;
         SDL_Rect card = ui_rect(list_pane.x + gap + col * (card_w + gap),
                                 list_pane.y + gap + row * (card_h + gap),
@@ -533,7 +772,8 @@ static void ui_render(void) {
     } else {
         ui_fill_rect(g_ui.renderer, &detail_pane, ui_color(29, 31, 35));
         ui_draw_rect(g_ui.renderer, &detail_pane, ui_color(142, 120, 80));
-        ui_draw_text(g_ui.renderer, detail_pane.x + 16, detail_pane.y + 16, "NO MODS MATCH THE CURRENT FILTERS.", 1, ui_color(220, 220, 220));
+        ui_draw_text(g_ui.renderer, detail_pane.x + ui_px(16, scale), detail_pane.y + ui_px(16, scale),
+                     "NO MODS MATCH THE CURRENT FILTERS.", small_text_scale, ui_color(220, 220, 220));
     }
 
     SDL_RenderPresent(g_ui.renderer);
@@ -541,20 +781,28 @@ static void ui_render(void) {
 
 static int ui_handle_mouse_down(int x, int y) {
     int width;
-    int height;
+    int scale;
+    int grid_y;
     int left_w;
-    UIButton buttons[5];
+    int gap;
+    int button_h;
+    int button_y;
+    UIButton buttons[4];
 
-    SDL_GetRendererOutputSize(g_ui.renderer, &width, &height);
+    SDL_GetRendererOutputSize(g_ui.renderer, &width, NULL);
+    scale = ui_scale_unit();
+    gap = ui_px(12, scale);
+    grid_y = ui_px(92, scale);
+    button_h = ui_px(26, scale);
+    button_y = ui_px(52, scale);
     left_w = width * 58 / 100;
-    buttons[0] = (UIButton){"Refresh", ui_rect(16, 52, 88, 26), 1};
-    buttons[1] = (UIButton){g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(112, 52, 96, 26), 1};
-    buttons[2] = (UIButton){sort_label(g_ui.sort), ui_rect(216, 52, 96, 26), 1};
-    buttons[3] = (UIButton){pop_label(g_ui.pop_version), ui_rect(320, 52, 72, 26), 1};
-    buttons[4] = (UIButton){g_ui.mod_count > 0 && g_ui.mods[g_ui.selected].is_downloaded == 2 ? "Play" : "Download",
-                            ui_rect(width - 120, 52, 96, 26), g_ui.mod_count > 0};
+    buttons[0] = (UIButton){"Refresh", ui_rect(ui_px(16, scale), button_y, ui_px(88, scale), button_h), 1};
+    buttons[1] = (UIButton){g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(ui_px(112, scale), button_y, ui_px(96, scale), button_h), 1};
+    buttons[2] = (UIButton){sort_label(g_ui.sort), ui_rect(ui_px(216, scale), button_y, ui_px(96, scale), button_h), 1};
+    buttons[3] = (UIButton){g_ui.mod_count > 0 && g_ui.mods[g_ui.selected].is_downloaded == 2 ? "Play" : "Download",
+                            ui_rect(width - ui_px(120, scale), button_y, ui_px(96, scale), button_h), g_ui.mod_count > 0};
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 4; ++i) {
                 if (buttons[i].enabled && point_in_rect(x, y, &buttons[i].rect)) {
             if (i == 0) {
                 ui_refresh_catalog();
@@ -564,8 +812,6 @@ static int ui_handle_mouse_down(int x, int y) {
             } else if (i == 2) {
                 ui_cycle_sort();
             } else if (i == 3) {
-                ui_cycle_pop_version();
-            } else if (i == 4) {
                 if (g_ui.mod_count > 0 && g_ui.mods[g_ui.selected].is_downloaded == 2) {
                     g_ui.play_requested = 1;
                     g_ui.running = 0;
@@ -577,13 +823,12 @@ static int ui_handle_mouse_down(int x, int y) {
         }
     }
 
-    if (y >= 92 && x < left_w && g_ui.mod_count > 0) {
+    if (y >= grid_y && x < left_w && g_ui.mod_count > 0) {
         int columns = 2;
-        int card_h = 180;
-        int gap = 12;
-        int card_w = (left_w - 18 - gap * (columns + 1)) / columns;
-        int rel_x = x - 12;
-        int rel_y = y - 92;
+        int card_h = ui_px(180, scale);
+        int card_w = (left_w - ui_px(18, scale) - gap * (columns + 1)) / columns;
+        int rel_x = x - gap;
+        int rel_y = y - grid_y;
         int col = rel_x / (card_w + gap);
         int row = rel_y / (card_h + gap);
         if (col >= 0 && col < columns && row >= 0) {
@@ -608,8 +853,6 @@ static void ui_handle_keydown(const SDL_KeyboardEvent *key) {
         ui_reload_mods();
     } else if (key->keysym.sym == SDLK_s) {
         ui_cycle_sort();
-    } else if (key->keysym.sym == SDLK_p) {
-        ui_cycle_pop_version();
     } else if (key->keysym.sym == SDLK_BACKSPACE) {
         size_t len = strlen(g_ui.search);
         if (len > 0) {
@@ -657,6 +900,15 @@ int ui_init(SDL_Window *window, SDL_Renderer *renderer, const UICallbacks *callb
     if (!(IMG_Init(IMG_INIT_PNG) & IMG_INIT_PNG)) {
         return -1;
     }
+    g_ui.download_mutex = SDL_CreateMutex();
+    g_ui.download_cond = SDL_CreateCond();
+    if (!g_ui.download_mutex || !g_ui.download_cond) {
+        return -1;
+    }
+    g_ui.download_thread = SDL_CreateThread(ui_download_worker, "sdlpopmod-shot-dl", NULL);
+    if (!g_ui.download_thread) {
+        return -1;
+    }
     SDL_StartTextInput();
     if (ui_reload_mods() != 0) {
         return -1;
@@ -676,29 +928,41 @@ const char *ui_run_browser(SDL_Window *window, SDL_Renderer *renderer) {
     g_ui.running = 1;
     g_ui.play_requested = 0;
     while (g_ui.running) {
+        if (g_ui.download_mutex) {
+            SDL_LockMutex(g_ui.download_mutex);
+            if (g_ui.download_refresh_needed) {
+                g_ui.download_refresh_needed = 0;
+                SDL_UnlockMutex(g_ui.download_mutex);
+                ui_refresh_local_screenshot_paths();
+            } else {
+                SDL_UnlockMutex(g_ui.download_mutex);
+            }
+        }
         while (SDL_PollEvent(&event)) {
             switch (event.type) {
                 case SDL_QUIT:
                     g_ui.running = 0;
                     break;
                 case SDL_MOUSEMOTION:
+                    {
+                    int scale = ui_scale_unit();
                     g_ui.hovered_button = -1;
-                    for (int i = 0; i < 5; ++i) {
-                        UIButton buttons[5] = {
-                            {"Refresh", ui_rect(16, 52, 88, 26), 1},
-                            {g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(112, 52, 96, 26), 1},
-                            {sort_label(g_ui.sort), ui_rect(216, 52, 96, 26), 1},
-                            {pop_label(g_ui.pop_version), ui_rect(320, 52, 72, 26), 1},
+                    for (int i = 0; i < 4; ++i) {
+                        UIButton buttons[4] = {
+                            {"Refresh", ui_rect(ui_px(16, scale), ui_px(52, scale), ui_px(88, scale), ui_px(26, scale)), 1},
+                            {g_ui.downloaded_only ? "Local: ON" : "Local: OFF", ui_rect(ui_px(112, scale), ui_px(52, scale), ui_px(96, scale), ui_px(26, scale)), 1},
+                            {sort_label(g_ui.sort), ui_rect(ui_px(216, scale), ui_px(52, scale), ui_px(96, scale), ui_px(26, scale)), 1},
                             {g_ui.mod_count > 0 && g_ui.mods[g_ui.selected].is_downloaded == 2 ? "Play" : "Download",
                              ui_rect(0, 0, 0, 0), g_ui.mod_count > 0}
                         };
                         int width;
                         SDL_GetRendererOutputSize(g_ui.renderer, &width, NULL);
-                        buttons[4].rect = ui_rect(width - 120, 52, 96, 26);
+                        buttons[4].rect = ui_rect(width - ui_px(120, scale), ui_px(52, scale), ui_px(96, scale), ui_px(26, scale));
                         if (point_in_rect(event.motion.x, event.motion.y, &buttons[i].rect)) {
                             g_ui.hovered_button = i;
                             break;
                         }
+                    }
                     }
                     break;
                 case SDL_MOUSEBUTTONDOWN:
@@ -777,6 +1041,24 @@ const char *ui_run_browser(SDL_Window *window, SDL_Renderer *renderer) {
 }
 
 void ui_shutdown(void) {
+    if (g_ui.download_mutex) {
+        SDL_LockMutex(g_ui.download_mutex);
+        g_ui.download_stop = 1;
+        SDL_CondSignal(g_ui.download_cond);
+        SDL_UnlockMutex(g_ui.download_mutex);
+    }
+    if (g_ui.download_thread) {
+        SDL_WaitThread(g_ui.download_thread, NULL);
+        g_ui.download_thread = NULL;
+    }
+    if (g_ui.download_cond) {
+        SDL_DestroyCond(g_ui.download_cond);
+        g_ui.download_cond = NULL;
+    }
+    if (g_ui.download_mutex) {
+        SDL_DestroyMutex(g_ui.download_mutex);
+        g_ui.download_mutex = NULL;
+    }
     db_free_browse_entries(g_ui.mods, g_ui.mod_count);
     g_ui.mods = NULL;
     g_ui.mod_count = 0;

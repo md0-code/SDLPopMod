@@ -288,7 +288,7 @@ static int run_browser(const AppContext *app) {
     }
 
     window = SDL_CreateWindow("SDLPopMod", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
-                              SDL_WINDOW_RESIZABLE);
+                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer && window) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
@@ -301,6 +301,7 @@ static int run_browser(const AppContext *app) {
 
     callbacks.refresh_catalog = app_refresh_catalog;
     callbacks.download_mod = app_download_mod;
+    callbacks.data_dir = app->data_dir;
     callbacks.userdata = (void *)app;
     if (ui_init(window, renderer, &callbacks) != 0) {
         fprintf(stderr, "UI initialization failed.\n");
