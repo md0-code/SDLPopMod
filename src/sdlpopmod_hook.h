@@ -1,12 +1,27 @@
 #ifndef SDLPOPMOD_HOOK_H
 #define SDLPOPMOD_HOOK_H
 
-#include <SDL.h>
+/*
+ * Called from patched SDLPoP main() after SDL_Init().
+ * Opens the database, resolves the data directory, and starts a background
+ * thread to sync the mod catalog from mods.xml.
+ */
+void sdlpopmod_init(void);
 
-int sdlpopmod_is_title_screen_active(void);
-void sdlpopmod_hook_init(SDL_Window *window, SDL_Renderer *renderer);
-int sdlpopmod_handle_event(SDL_Window *window, SDL_Renderer *renderer, const SDL_Event *event);
-void sdlpopmod_before_present(SDL_Window *window, SDL_Renderer *renderer);
-void sdlpopmod_draw_mods_option(SDL_Renderer *renderer);
+/*
+ * Called from the patched pause-menu handler when the player selects
+ * "Custom Levels" (between "Restart Level" and "Settings").
+ * Blocks until the player activates an entry or presses Escape.
+ */
+void sdlpopmod_open_mod_list(void);
+
+/*
+ * Called from the patched return-to-menu code path.
+ * Swaps saves back and clears the active levelset if a mod was active.
+ */
+void sdlpopmod_on_return_to_menu(void);
+
+/* Sentinel returned by the UI for the fixed "Original Game" first entry. */
+#define SDLPOPMOD_ORIGINAL_ID "_original"
 
 #endif

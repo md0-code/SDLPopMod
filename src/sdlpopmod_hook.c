@@ -18,27 +18,22 @@
 #error "sdlpopmod_hook.c must only be compiled in the SDLPoP-integrated build."
 #endif
 
+/*
+ * SDLPoP globals — exact names must be confirmed from the target SDLPoP source
+ * (typically declared in seg009.c / main.c). Update once the target commit has
+ * been reviewed as part of the Phase 3 source study task.
+ */
+extern SDL_Window   *window_;
+extern SDL_Renderer *renderer_;
+
 typedef struct {
     char *data_dir;
     char *ini_path;
-    SDL_Renderer *renderer;
-    SDL_Window *window;
-    int initialized;
-    int browser_active;
-    int was_on_title_screen;
-    char active_mod_id[32];
-} HookState;
+    char  active_mod_id[32];
+    int   initialized;
+} SDLPopModState;
 
-static HookState g_hook;
-
-#if defined(__GNUC__) || defined(__clang__)
-#define SDLPOPMOD_WEAK __attribute__((weak))
-#else
-#define SDLPOPMOD_WEAK
-#endif
-
-extern short start_level SDLPOPMOD_WEAK;
-extern signed char is_menu_shown SDLPOPMOD_WEAK;
+static SDLPopModState g_state;
 
 /* Public domain 8x8 bitmap font, same visual style as the standalone UI. */
 static const unsigned char font8x8_basic[128][8] = {
@@ -85,82 +80,39 @@ static const unsigned char font8x8_basic[128][8] = {
     {24,24,24,0,24,24,24,0},{112,24,24,14,24,24,112,0},{118,220,0,0,0,0,0,0},{0,16,56,108,198,198,254,0}
 };
 
-static void hook_draw_char(SDL_Renderer *renderer, int x, int y, char ch, int scale, SDL_Color color) {
-    int row;
-    int col;
-    unsigned char bits;
+/* ---------------------------------------------------------------------------
+ * Levelset helper
+ * ---------------------------------------------------------------------------*/
 
-    if ((unsigned char)ch >= 128) {
-        ch = '?';
-    }
-
-    SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-    for (row = 0; row < 8; ++row) {
-        bits = font8x8_basic[(unsigned char)ch][row];
-        for (col = 0; col < 8; ++col) {
-            if (bits & (1u << (7 - col))) {
-                SDL_Rect px = {x + col * scale, y + row * scale, scale, scale};
-                SDL_RenderFillRect(renderer, &px);
-            }
-        }
-    }
-}
-
-static void hook_draw_text(SDL_Renderer *renderer, int x, int y, const char *text, int scale, SDL_Color color) {
-    int cursor_x = x;
-    size_t i;
-
-    if (!text) {
-        return;
-    }
-
-    for (i = 0; text[i] != '\0'; ++i) {
-        hook_draw_char(renderer, cursor_x, y, text[i], scale, color);
-        cursor_x += 8 * scale;
-    }
-}
-
-static char *hook_guess_ini_path(void) {
-    if (util_file_exists("SDLPoP.ini")) {
-        return util_strdup("SDLPoP.ini");
-    }
-    return util_strdup("SDLPoP.ini");
-}
-
-static int hook_set_levelset_path(const char *ini_path, const char *levelset_path) {
-    IniDoc *doc;
+static int set_levelset(const char *ini_path, const char *levelset_path)
+{
+    IniDoc *doc = spm_ini_load(ini_path);
     int rc;
 
-    if (!ini_path) {
-        return -1;
-    }
-
-    doc = spm_ini_load(ini_path);
     if (!doc) {
         return -1;
     }
-
-    spm_ini_set(doc, "levelset", "levelset_name", levelset_path ? levelset_path : "");
+    spm_ini_set(doc, "levelset", "levelset_name",
+                levelset_path ? levelset_path : "");
     rc = spm_ini_save(doc, ini_path);
     spm_ini_free(doc);
     return rc;
 }
 
-static int hook_sync_catalog(const char *data_dir) {
-    char *cache_dir = NULL;
-    char *cache_path = NULL;
-    char *xml = NULL;
-    ModMetadata *mods = NULL;
-    int count = 0;
-    int rc = -1;
-    char *fetched_at = NULL;
+/* ---------------------------------------------------------------------------
+ * Background catalog sync
+ * ---------------------------------------------------------------------------*/
 
-    if (db_open(data_dir) != 0 || db_migrate() != 0) {
-        return -1;
-    }
+static int sync_thread_fn(void *data)
+{
+    const char   *data_dir   = (const char *)data;
+    char         *cache_dir  = util_path_join(data_dir, "cache");
+    char         *cache_path = util_path_join(cache_dir, "mods.xml");
+    char         *xml        = NULL;
+    ModMetadata  *mods       = NULL;
+    int           count      = 0;
+    char         *fetched_at = NULL;
 
-    cache_dir = util_path_join(data_dir, "cache");
-    cache_path = util_path_join(cache_dir, "mods.xml");
     if (!cache_dir || !cache_path || util_mkdir_p(cache_dir) != 0) {
         goto cleanup;
     }
@@ -171,307 +123,203 @@ static int hook_sync_catalog(const char *data_dir) {
     }
 
     fetched_at = util_iso8601_now();
-    if (!fetched_at) {
-        goto cleanup;
+    if (fetched_at) {
+        db_upsert_mods(mods, count, fetched_at);
+        db_set_setting("last_xml_fetch", fetched_at);
     }
-
-    if (db_upsert_mods(mods, count, fetched_at) != 0 || db_set_setting("last_xml_fetch", fetched_at) != 0) {
-        goto cleanup;
-    }
-
-    rc = 0;
 
 cleanup:
     mod_metadata_array_free(mods, count);
     free(fetched_at);
     free(xml);
-    free(cache_dir);
     free(cache_path);
-    return rc;
+    free(cache_dir);
+    return 0;
 }
 
-static void hook_download_progress(const char *label, long long current, long long total, void *userdata) {
-    (void)label;
-    (void)current;
-    (void)total;
-    (void)userdata;
+/* ---------------------------------------------------------------------------
+ * Download helper
+ * ---------------------------------------------------------------------------*/
+
+static void download_progress_cb(const char *label, long long current,
+                                  long long total, void *userdata)
+{
+    (void)label; (void)current; (void)total; (void)userdata;
 }
 
-static int hook_download_mod(const char *mod_id, const char *data_dir) {
-    char *mods_dir = NULL;
-    char *mod_dir = NULL;
-    char *archive_path = NULL;
-    char *extract_dir = NULL;
-    char *screens_dir = NULL;
-    ModMetadata mod;
-    int i;
-    int rc = -1;
+static int download_mod(const char *mod_id, const char *data_dir)
+{
+    char *mods_dir     = util_path_join(data_dir, "mods");
+    char *mod_dir      = util_path_join(mods_dir, mod_id);
+    char *archive_path = util_path_join(mod_dir, "archive.zip");
+    char *extract_dir  = util_path_join(mod_dir, "extracted");
     char *downloaded_at = NULL;
+    int   rc = -1;
 
-    memset(&mod, 0, sizeof(mod));
-
-    if (db_open(data_dir) != 0 || db_migrate() != 0) {
-        return -1;
-    }
-    if (db_get_mod(mod_id, &mod) != 0) {
-        return -1;
-    }
-
-    mods_dir = util_path_join(data_dir, "mods");
-    mod_dir = util_path_join(mods_dir, mod_id);
-    archive_path = util_path_join(mod_dir, "archive.zip");
-    extract_dir = util_path_join(mod_dir, "extracted");
-    screens_dir = util_path_join(mod_dir, "screenshots");
-    if (!mods_dir || !mod_dir || !archive_path || !extract_dir || !screens_dir || util_mkdir_p(mod_dir) != 0) {
+    if (!mods_dir || !mod_dir || !archive_path || !extract_dir ||
+        util_mkdir_p(mod_dir) != 0) {
         goto cleanup;
     }
 
-    if (scraper_download_mod(mod_id, archive_path, hook_download_progress, NULL) != 0 ||
-        downloader_extract(archive_path, extract_dir) != 0 ||
-        scraper_download_screenshots(mod_id, mod.n_screenshots, screens_dir) != 0) {
+    if (scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL) != 0 ||
+        downloader_extract(archive_path, extract_dir) != 0) {
         goto cleanup;
     }
 
     downloaded_at = util_iso8601_now();
-    if (!downloaded_at || db_mark_downloaded(mod_id, 2, downloaded_at, extract_dir) != 0) {
-        goto cleanup;
+    if (downloaded_at && db_mark_downloaded(mod_id, 2, downloaded_at, extract_dir) == 0) {
+        rc = 0;
     }
-
-    for (i = 1; i <= mod.n_screenshots; ++i) {
-        char filename[32];
-        char *local_path;
-
-        snprintf(filename, sizeof(filename), "%d.png", i);
-        local_path = util_path_join(screens_dir, filename);
-        if (!local_path) {
-            goto cleanup;
-        }
-        if (util_file_exists(local_path) && db_set_screenshot_path(mod_id, i, local_path) != 0) {
-            free(local_path);
-            goto cleanup;
-        }
-        free(local_path);
-    }
-
-    rc = 0;
 
 cleanup:
     free(downloaded_at);
-    mod_metadata_free(&mod);
     free(mods_dir);
     free(mod_dir);
     free(archive_path);
     free(extract_dir);
-    free(screens_dir);
     return rc;
 }
 
-static int hook_refresh_catalog_cb(void *userdata) {
-    return hook_sync_catalog((const char *)userdata);
+/* ---------------------------------------------------------------------------
+ * UICallbacks adapters
+ * ---------------------------------------------------------------------------*/
+
+static int cb_refresh_catalog(void *userdata)
+{
+    return sync_thread_fn(userdata);
 }
 
-static int hook_download_mod_cb(const char *mod_id, void *userdata) {
-    return hook_download_mod(mod_id, (const char *)userdata);
+static int cb_download_mod(const char *mod_id, void *userdata)
+{
+    return download_mod(mod_id, (const char *)userdata);
 }
 
-static void hook_push_start_key(void) {
-    SDL_Event event;
+/* ---------------------------------------------------------------------------
+ * Public API
+ * ---------------------------------------------------------------------------*/
 
-    SDL_zero(event);
-    event.type = SDL_KEYDOWN;
-    event.key.state = SDL_PRESSED;
-    event.key.keysym.sym = SDLK_RETURN;
-    SDL_PushEvent(&event);
+void sdlpopmod_init(void)
+{
+    char *active_mod_id;
 
-    SDL_zero(event);
-    event.type = SDL_KEYUP;
-    event.key.state = SDL_RELEASED;
-    event.key.keysym.sym = SDLK_RETURN;
-    SDL_PushEvent(&event);
-}
-
-static void hook_open_browser(void) {
-    UICallbacks callbacks;
-    char *selected_mod;
-    char *mods_dir = NULL;
-    char *mod_dir = NULL;
-    char *extract_dir = NULL;
-    char *played_at = NULL;
-
-    if (g_hook.browser_active || !g_hook.renderer) {
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.data_dir = util_resolve_data_dir(NULL);
+    if (!g_state.data_dir) {
         return;
     }
 
-    if (!g_hook.window) {
-        g_hook.window = SDL_GetKeyboardFocus();
-        if (!g_hook.window) {
-            g_hook.window = SDL_GetMouseFocus();
-        }
-    }
-
-    if (!g_hook.window || !g_hook.data_dir || !g_hook.ini_path) {
+    if (db_open(g_state.data_dir) != 0 || db_migrate() != 0) {
         return;
     }
 
-    callbacks.refresh_catalog = hook_refresh_catalog_cb;
-    callbacks.download_mod = hook_download_mod_cb;
-    callbacks.data_dir = g_hook.data_dir;
-    callbacks.userdata = g_hook.data_dir;
+    g_state.ini_path = util_strdup("SDLPoP.ini");
 
-    g_hook.browser_active = 1;
-    if (ui_init(g_hook.window, g_hook.renderer, &callbacks) != 0) {
-        g_hook.browser_active = 0;
+    active_mod_id = db_get_setting("active_mod_id");
+    if (active_mod_id) {
+        snprintf(g_state.active_mod_id, sizeof(g_state.active_mod_id),
+                 "%s", active_mod_id);
+        free(active_mod_id);
+    }
+
+    g_state.initialized = 1;
+
+    /* Spawn background thread to sync catalog — non-blocking. */
+    SDL_CreateThread(sync_thread_fn, "sdlpopmod_sync", g_state.data_dir);
+}
+
+void sdlpopmod_open_mod_list(void)
+{
+    UICallbacks  callbacks;
+    char        *selected;
+    char        *mods_dir    = NULL;
+    char        *mod_dir     = NULL;
+    char        *extract_dir = NULL;
+    char        *played_at   = NULL;
+
+    if (!g_state.initialized || !window_ || !renderer_) {
         return;
     }
 
-    selected_mod = (char *)ui_run_browser(g_hook.window, g_hook.renderer);
+    callbacks.refresh_catalog = cb_refresh_catalog;
+    callbacks.download_mod    = cb_download_mod;
+    callbacks.data_dir        = g_state.data_dir;
+    callbacks.userdata        = g_state.data_dir;
+
+    if (ui_init(window_, renderer_, &callbacks) != 0) {
+        return;
+    }
+
+    selected = (char *)ui_run_browser(window_, renderer_);
     ui_shutdown();
-    g_hook.browser_active = 0;
 
-    if (!selected_mod) {
+    if (!selected) {
+        return; /* Escape — no change */
+    }
+
+    /*
+     * SDLPOPMOD_ORIGINAL_ID is the sentinel returned by the UI when the player
+     * selects the fixed "Original Game" first entry (Phase 2). Activating it
+     * clears the levelset and restores the vanilla saves.
+     */
+    if (strcmp(selected, SDLPOPMOD_ORIGINAL_ID) == 0) {
+        if (g_state.active_mod_id[0] != '\0' &&
+            saves_init(g_state.data_dir, g_state.ini_path) == 0) {
+            saves_swap_out(g_state.active_mod_id);
+        }
+        set_levelset(g_state.ini_path, "");
+        db_set_setting("active_mod_id", NULL);
+        g_state.active_mod_id[0] = '\0';
+        free(selected);
         return;
     }
 
-    mods_dir = util_path_join(g_hook.data_dir, "mods");
-    mod_dir = util_path_join(mods_dir, selected_mod);
+    mods_dir    = util_path_join(g_state.data_dir, "mods");
+    mod_dir     = util_path_join(mods_dir, selected);
     extract_dir = util_path_join(mod_dir, "extracted");
     if (!mods_dir || !mod_dir || !extract_dir) {
         goto cleanup;
     }
 
-    if (saves_init(g_hook.data_dir, g_hook.ini_path) == 0) {
-        saves_swap_in(selected_mod);
+    if (saves_init(g_state.data_dir, g_state.ini_path) == 0) {
+        saves_swap_in(selected);
     }
-    if (hook_set_levelset_path(g_hook.ini_path, extract_dir) != 0) {
+    if (set_levelset(g_state.ini_path, extract_dir) != 0) {
         goto cleanup;
     }
 
-    snprintf(g_hook.active_mod_id, sizeof(g_hook.active_mod_id), "%s", selected_mod);
+    snprintf(g_state.active_mod_id, sizeof(g_state.active_mod_id),
+             "%s", selected);
     played_at = util_iso8601_now();
-    db_record_mod_played(selected_mod, played_at);
-    db_set_setting("active_mod_id", selected_mod);
-    hook_push_start_key();
+    db_record_mod_played(selected, played_at);
+    db_set_setting("active_mod_id", selected);
 
 cleanup:
     free(played_at);
     free(mods_dir);
     free(mod_dir);
     free(extract_dir);
-    free(selected_mod);
+    free(selected);
 }
 
-int sdlpopmod_is_title_screen_active(void) {
-#if defined(__GNUC__) || defined(__clang__)
-    if (&start_level == NULL || &is_menu_shown == NULL) {
-        return 0;
-    }
-#endif
+void sdlpopmod_on_return_to_menu(void)
+{
+    IniDoc *doc;
 
-    /* SDLPoP can show either the splash screen or the title sequence before a level starts. */
-    return start_level < 0 && !is_menu_shown;
-}
-
-void sdlpopmod_draw_mods_option(SDL_Renderer *renderer) {
-    int width = 0;
-    int height = 0;
-    int scale;
-    int panel_w;
-    int panel_h;
-    SDL_Rect panel;
-    SDL_Color gold = {244, 211, 147, 255};
-
-    if (!renderer) {
+    if (!g_state.initialized || g_state.active_mod_id[0] == '\0') {
         return;
     }
 
-    SDL_GetRendererOutputSize(renderer, &width, &height);
-    scale = (width >= 1600 || height >= 900) ? 2 : 1;
-    panel_w = 13 * 8 * scale + 24 * scale;
-    panel_h = 14 * scale + 16 * scale;
-    panel.x = width - panel_w - 24 * scale;
-    panel.y = height - panel_h - 20 * scale;
-    panel.w = panel_w;
-    panel.h = panel_h;
-
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 39, 24, 11, 180);
-    SDL_RenderFillRect(renderer, &panel);
-    SDL_SetRenderDrawColor(renderer, 207, 170, 102, 255);
-    SDL_RenderDrawRect(renderer, &panel);
-
-    hook_draw_text(renderer, panel.x + 12 * scale, panel.y + 8 * scale, "MODS [M]", scale, gold);
-}
-
-void sdlpopmod_hook_init(SDL_Window *window, SDL_Renderer *renderer) {
-    if (g_hook.initialized) {
-        if (window) {
-            g_hook.window = window;
-        }
-        if (renderer) {
-            g_hook.renderer = renderer;
-        }
-        return;
+    if (saves_init(g_state.data_dir, g_state.ini_path) == 0) {
+        saves_swap_out(g_state.active_mod_id);
     }
 
-    memset(&g_hook, 0, sizeof(g_hook));
-    g_hook.window = window;
-    g_hook.renderer = renderer;
-    g_hook.data_dir = util_resolve_data_dir(NULL);
-    g_hook.ini_path = hook_guess_ini_path();
-    if (g_hook.data_dir && db_open(g_hook.data_dir) == 0) {
-        db_migrate();
+    doc = spm_ini_load(g_state.ini_path);
+    if (doc) {
+        spm_ini_set(doc, "levelset", "levelset_name", "");
+        spm_ini_save(doc, g_state.ini_path);
+        spm_ini_free(doc);
     }
 
-    g_hook.initialized = 1;
-}
-
-int sdlpopmod_handle_event(SDL_Window *window, SDL_Renderer *renderer, const SDL_Event *event) {
-    if (!event) {
-        return 1;
-    }
-
-    sdlpopmod_hook_init(window, renderer);
-    if (window) {
-        g_hook.window = window;
-    }
-    if (renderer) {
-        g_hook.renderer = renderer;
-    }
-
-    if (g_hook.browser_active) {
-        return 1;
-    }
-
-    if (event->type == SDL_KEYDOWN && sdlpopmod_is_title_screen_active()) {
-        if ((event->key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) == 0 &&
-            event->key.keysym.scancode == SDL_SCANCODE_M) {
-            hook_open_browser();
-            return 0;
-        }
-    }
-
-    return 1;
-}
-
-void sdlpopmod_before_present(SDL_Window *window, SDL_Renderer *renderer) {
-    sdlpopmod_hook_init(window, renderer);
-    if (window) {
-        g_hook.window = window;
-    }
-    if (renderer) {
-        g_hook.renderer = renderer;
-    }
-
-    if (sdlpopmod_is_title_screen_active()) {
-        sdlpopmod_draw_mods_option(renderer);
-        if (!g_hook.was_on_title_screen && g_hook.active_mod_id[0] != '\0' &&
-            g_hook.data_dir && g_hook.ini_path && saves_init(g_hook.data_dir, g_hook.ini_path) == 0) {
-            saves_swap_out(g_hook.active_mod_id);
-            hook_set_levelset_path(g_hook.ini_path, "");
-            g_hook.active_mod_id[0] = '\0';
-        }
-        g_hook.was_on_title_screen = 1;
-    } else {
-        g_hook.was_on_title_screen = 0;
-    }
+    db_set_setting("active_mod_id", NULL);
+    g_state.active_mod_id[0] = '\0';
 }

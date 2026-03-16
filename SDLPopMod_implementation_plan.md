@@ -3,14 +3,14 @@
 ## Table of Contents
 
 1. [Overview and Goals](#1-overview-and-goals)
-2. [Architecture Decision: Non-Invasive Integration Strategy](#2-architecture-decision-non-invasive-integration-strategy)
+2. [Architecture Decision: Patch-Based Native Integration](#2-architecture-decision-patch-based-native-integration)
 3. [Repository and Directory Structure](#3-repository-and-directory-structure)
 4. [Technology Stack and Dependencies](#4-technology-stack-and-dependencies)
 5. [Data Sources and Scraping Layer](#5-data-sources-and-scraping-layer)
 6. [Database Schema](#6-database-schema)
 7. [Download and Extraction Pipeline](#7-download-and-extraction-pipeline)
 8. [UI Layer: In-Menu Mod List](#8-ui-layer-in-menu-mod-list)
-9. [SDLPoP Integration — Hook Mechanism](#9-sdlpop-integration--hook-mechanism)
+9. [SDLPoP Integration — Source Patches](#9-sdlpop-integration--source-patches)
 10. [Save Game Management](#10-save-game-management)
 11. [SDLPoP.ini and Levelset Configuration](#11-sdlpopini-and-levelset-configuration)
 12. [Build System Integration](#12-build-system-integration)
@@ -23,9 +23,9 @@
 
 ## 1. Overview and Goals
 
-**SDLPopMod** (`sdlpopmod`) is an extension to the [SDLPoP](https://github.com/NagyD/SDLPoP) Prince of Persia remake that adds an in-game mod catalogue, browser, downloader, and save manager. It is implemented as a companion module that integrates with SDLPoP **without modifying any existing SDLPoP `.c` or `.h` source files**. It survives upstream SDLPoP updates because the only shared artifact is:
+**SDLPopMod** (`sdlpopmod`) is an extension to the [SDLPoP](https://github.com/NagyD/SDLPoP) Prince of Persia remake that adds an in-game mod catalogue, browser, downloader, and save manager. It integrates directly into SDLPoP's source code via a set of **reapplicable patch files**. All modifications to SDLPoP's existing `.c` and `.h` files are delivered as unified diffs, so they can be cleanly reapplied when SDLPoP is updated to a new version. The integration consists of:
 
-- A two-line addition to `CMakeLists.txt` (optionally delivered as a patch file)
+- Patch files modifying SDLPoP's `CMakeLists.txt` and relevant source files (menu code, main loop)
 - A set of new source files compiled alongside SDLPoP
 
 ### Functional Requirements
@@ -33,57 +33,62 @@
 | # | Requirement |
 |---|-------------|
 | R1 | Scrape and mirror all mods from `https://www.popot.org/xml/mods.xml` (the official machine-readable feed) |
-| R2 | Download ZIP archives and screenshots; unpack to a local `mods/` folder with per-mod subdirectories |
+| R2 | Download ZIP archives; unpack to a local `mods/` folder with per-mod subdirectories |
 | R3 | Maintain a local SQLite database of mod metadata, play counts, and last-play timestamps |
-| R4 | Add a "**Custom Levels**" entry to SDLPoP's existing main/pause menu that opens a list of all locally stored mods, ordered by release date (descending), showing title, installed marker, last-played date, release date, and description |
-| R5 | Allow the player to select and activate a mod directly from the in-menu list; the list is rendered within the existing menu flow, not as a separate screen |
+| R4 | Add a "**Custom Levels**" entry to SDLPoP's existing **pause menu**, placed between "Restart Level" and "Settings", that opens a scrollable list of locally stored mods. The list's first entry is a fixed **"Original Game"** entry; remaining entries are ordered by release year (descending), showing title, installed marker, last-played date, and release year |
+| R5 | Allow the player to select and activate a mod (or the original game) directly from the in-menu list; the list is rendered within the existing menu flow, not as a separate screen |
 | R6 | Maintain per-mod save game slots, swapped in/out transparently when a mod is selected or the player returns to the menu |
 
 ### Non-Functional Requirements
 
 | # | Requirement |
 |---|-------------|
-| NR1 | **Zero source modification** of SDLPoP — patches touch only `CMakeLists.txt` |
-| NR2 | Survives future SDLPoP releases; hook is resilient to changes in game logic |
+| NR1 | **Patch-based integration** — all modifications to SDLPoP source are delivered as reapplicable `.patch` files; patches are minimal, well-documented, and designed to survive upstream updates with minimal merge conflicts |
+| NR2 | Survives future SDLPoP releases; patches are small, localized, and target stable code paths |
 | NR3 | Polite scraping: respects `mods.xml` as the primary data source; HTML scraping is fallback only |
 | NR4 | Graceful degradation: if the network is unavailable, already-downloaded mods still work |
 | NR5 | Cross-platform: Linux, Windows, macOS (SDL2 handles portability) |
 
 ---
 
-## 2. Architecture Decision: Non-Invasive Integration Strategy
+## 2. Architecture Decision: Patch-Based Native Integration
 
-### Constraint Analysis
+### Approach
 
-SDLPoP is a single-executable C application. "Not touching source files" rules out direct function-body edits. However, several standard C/CMake techniques allow safe injection:
+SDLPoP is a single-executable C application with a well-structured codebase. The integration strategy is to **patch SDLPoP's own source files** — menu code, main loop, and build system — to add "Custom Levels" as a first-class native menu entry. All patches are delivered as unified diff files that can be reapplied to future SDLPoP releases.
 
-### Chosen Approach: Menu-Integrated Hook via `SDL_RenderPresent` Override + Event Filter
+This means "Custom Levels" is not an overlay, a hook, or an approximation of the menu — it **is** the original menu, with one additional entry handled by the original menu code. When the player navigates to it, SDLPoP's own menu system calls into our mod list code.
 
-The goal is to embed "Custom Levels" seamlessly into SDLPoP's existing main menu and pause menu, rather than launching a separate mod browser screen. The integration uses two complementary techniques:
+### What Gets Patched
 
-1. **`SDL_RenderPresent` override** — Our hook file provides a strong symbol for `SDL_RenderPresent`. After forwarding the call to the real implementation (resolved via `dlsym(RTLD_NEXT, ...)` on Linux/macOS), the override draws the "Custom Levels" menu item when the game is on the main or pause menu. When the user activates "Custom Levels", the same override renders the mod list view directly, using SDLPoP's existing SDL_Renderer — no window switch, no separate screen.
+| File | Change | Size |
+|------|--------|------|
+| `CMakeLists.txt` | Add sdlpopmod source files and dependencies to the build | ~15 lines |
+| Menu source (e.g. `seg000.c`) | Add "Custom Levels" to the menu item array; add a case branch in the menu handler to call `sdlpopmod_open_mod_list()` | ~10 lines |
+| Main loop / initialization | Call `sdlpopmod_init()` at startup (after SDL is initialized) so the database is opened and ready | ~3 lines |
 
-2. **`SDL_SetEventFilter`** — A global event filter registered via a `__attribute__((constructor))` function intercepts keyboard/gamepad events to handle navigation within the "Custom Levels" list (scrolling, selection, back) and suppresses events that would otherwise fall through to SDLPoP's own menu handler while the mod list is active.
+All patches are small, localized, and target stable parts of the codebase (the menu structure and initialization sequence rarely change between SDLPoP versions).
 
-The mod list is rendered as a simple text-based interface that matches the aesthetic of SDLPoP's menus — same color palette, same rendering context. This makes it feel like a natural extension of the game's UI rather than a bolted-on external tool.
+### What Does NOT Get Patched
 
-**Advantages:**
-- `__attribute__((constructor))` is supported on GCC (Linux), Clang (macOS/Linux), and MSVC equivalents (`#pragma section(".CRT$XCU")`).
-- The mod list lives inside the same rendering pass as the menu — no full-screen takeover, no separate event loop.
-- No linker wrapping (`--wrap`) needed, avoiding fragility to symbol name changes.
-- If SDLPoP's menu changes, only the position/offset constants in the hook need updating.
+Everything else is in new files (under `src/`) that are compiled alongside SDLPoP:
+- `sdlpopmod_hook.c` — initialization, mod list UI rendering, event handling
+- `database.c`, `scraper.c`, `downloader.c`, `ui.c`, `saves.c`, `ini_manager.c` — all self-contained modules
+
+### Advantages
+
+- **It IS the original menu** — not a simulation. Navigation, rendering, font, colors, timing — everything is native SDLPoP.
+- No `SDL_RenderPresent` override, no `dlsym` hacks, no `__attribute__((constructor))`, no shadow cursor tracking.
+- The patches are tiny and human-readable. When SDLPoP updates, `git apply` or `patch -p1` will either apply cleanly or produce a clear conflict that takes seconds to resolve.
+- Cross-platform by default — no platform-specific symbol interposition needed.
+
+### Alternative Considered (and Rejected): Symbol Override / Hook-Only Approach
+
+An earlier design attempted zero source modification by overriding `SDL_RenderPresent` to inject menu items and using `__attribute__((constructor))` + event filters to intercept input. This was fragile (platform-specific `dlsym`/`GetProcAddress` tricks), required a shadow cursor to track menu state, and produced a menu entry that merely *resembled* the original rather than *being* the original. Rejected in favor of direct patching.
 
 ### Alternative Considered (and Rejected): Standalone Companion App
 
-A fully separate executable (a "launcher") was also evaluated. While it would be even more decoupled, it cannot provide an **in-game** menu experience — the player would need to exit SDLPoP and use a separate application. Rejected.
-
-### Alternative Considered (and Rejected): Separate Full-Screen Mod Browser
-
-An earlier design called for a dedicated SDL2-rendered mod browser with screenshot grids, filter bars, and a detail panel — essentially a full application screen replacing SDLPoP's display. This was rejected in favor of embedding the mod list directly within the existing menu flow. The separate browser approach created a jarring context switch; the menu-integrated list is simpler, more cohesive, and requires less UI code.
-
-### Alternative Considered (and Rejected): `LD_PRELOAD` / Dynamic Library Shim
-
-This approach (preloading a shared library to override SDL2 symbols) works on Linux but is fragile on Windows and macOS, and is harder to package. Ruled out on portability grounds.
+A fully separate executable would avoid touching SDLPoP entirely but cannot provide an in-game menu. The player would need to quit the game to select mods. Rejected.
 
 ---
 
@@ -94,11 +99,13 @@ sdlpopmod/                              ← root of this extension
 │
 ├── CMakeLists.txt                      ← standalone build for sdlpopmod tooling
 ├── sdlpop_patch/
-│   ├── CMakeLists.patch                ← the ONE patch to SDLPoP's build system
-│   └── apply_patch.sh                  ← helper script to apply the patch
+│   ├── CMakeLists.patch                ← adds sdlpopmod sources to the build
+│   ├── menu.patch                      ← adds "Custom Levels" to the menu
+│   ├── init.patch                      ← adds sdlpopmod_init() + return-to-menu callback
+│   └── apply_patch.sh                  ← helper script to apply all patches
 │
 ├── src/
-│   ├── sdlpopmod_hook.c                ← __attribute__((constructor)) + event filter
+│   ├── sdlpopmod_hook.c                ← init, mod list entry point, save swap callbacks
 │   ├── sdlpopmod_hook.h
 │   ├── scraper.c                       ← mods.xml fetch + parse
 │   ├── scraper.h
@@ -106,7 +113,7 @@ sdlpopmod/                              ← root of this extension
 │   ├── database.h
 │   ├── downloader.c                    ← libcurl download + libzip extraction
 │   ├── downloader.h
-│   ├── ui.c                            ← SDL2 mod browser UI
+│   ├── ui.c                            ← SDL2 mod list UI (in-menu rendering)
 │   ├── ui.h
 │   ├── saves.c                         ← per-mod save slot management
 │   ├── saves.h
@@ -265,7 +272,6 @@ CREATE TABLE mods (
     altered_graphics INTEGER DEFAULT 0,
     altered_audio   INTEGER DEFAULT 0,
     levels_changed  INTEGER DEFAULT 0,
-    n_screenshots   INTEGER DEFAULT 0,
     enjoyment_score REAL DEFAULT 0.0,
     difficulty_score REAL DEFAULT 0.0,
     s_executable_sdlpop TEXT,
@@ -304,18 +310,7 @@ CREATE TABLE tags (
 );
 ```
 
-### 6.4 `screenshots` Table
-
-```sql
-CREATE TABLE screenshots (
-    mod_id          TEXT NOT NULL REFERENCES mods(id),
-    idx             INTEGER NOT NULL,    -- 1-based
-    local_path      TEXT,               -- NULL if not yet downloaded
-    PRIMARY KEY (mod_id, idx)
-);
-```
-
-### 6.5 `saves` Table
+### 6.4 `saves` Table
 
 ```sql
 CREATE TABLE saves (
@@ -327,7 +322,7 @@ CREATE TABLE saves (
 );
 ```
 
-### 6.6 `settings` Table (key-value)
+### 6.5 `settings` Table (key-value)
 
 ```sql
 CREATE TABLE settings (
@@ -355,8 +350,6 @@ CREATE TABLE settings (
   download ZIP → verify SHA-1/MD5 (if provided) → save as archive.zip
                 ↓
   extract ZIP  → write to extracted/
-                ↓
-  download screenshots → save to screenshots/
                 ↓
 [database] update is_downloaded=2, extracted_path
 ```
@@ -392,77 +385,83 @@ The downloader uses `libcurl`'s `CURLOPT_RESUME_FROM_LARGE` to resume interrupte
 
 ---
 
-## 8. UI Layer: Mod Browser
+## 8. UI Layer: In-Menu Mod List
 
 ### 8.1 Overview
 
-The mod browser is a full-window SDL2-rendered screen that replaces SDLPoP's normal display while active. It uses SDL2_ttf for text and SDL2_image for PNG loading. The visual style echoes the game's dungeon/palace aesthetic using a dark stone background.
+The mod list is rendered **within SDLPoP's existing menu flow** — not as a separate full-screen browser. When the player selects "Custom Levels" from the **pause menu**, `sdlpopmod_open_mod_list()` takes over rendering and presents a scrollable text-based list of all locally stored (downloaded) mods. The rendering uses SDLPoP's own `SDL_Renderer` and matches the game's visual style (same color palette, same rendering context).
+
+There is no separate UI event loop in normal menu operation — SDLPoP's own menu code calls `sdlpopmod_open_mod_list()` (see §9), which runs a local event loop to present the mod list. When the player selects a mod or presses Escape, the function returns and SDLPoP's menu resumes.
 
 ### 8.2 Screen Layout
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│  [◄ BACK]   MOD BROWSER                           [REFRESH CATALOG]  │  ← top bar
-├────────────────────────────────────────────────────────────┬─────────┤
-│  Filter: [All ▼] [Tags: ________] [Year: ____] [Author: _] │  SORT   │  ← filter bar
-├────────────────────────────────────────────────────────────┴─────────┤
+│                         CUSTOM LEVELS                                │  ← title
+├──────────────────────────────────────────────────────────────────────┤
 │                                                                       │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐             │  ← mod grid
-│  │[screenshot│  │[screenshot│  │[screenshot│  │[screenshot│            │
-│  │          │  │          │  │          │  │  + PLAY  │            │
-│  │          │  │          │  │          │  │  (active)│            │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘            │
-│  Mod Title     Mod Title     Mod Title     Mod Title                 │
-│  2015 • 14lv   2012 • 4lv    2018 • 10lv   2020 • 8lv               │
-│                                                                       │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐             │
-│  ...        │  ...        │  ...        │  ...        │             │
+│  ▸   [          ] Original Game                                      │  ← fixed first entry
+│      [2026-03-10] Prince of Darkness                          2024   │
+│      [2026-01-05] The Lost Temples                            2023   │
+│  [*] [          ] Forgotten Sands                             2022   │  ← active mod
+│      [2025-12-20] Princess of Persia                          2021   │
+│      [2025-11-01] Shadow and Flame                            2020   │
+│      [          ] The Palace Reborn                            2019   │
+│      [2025-08-15] Dark Dungeon                                2018   │
+│      ...                                                              │
 │                                                                       │
 ├──────────────────────────────────────────────────────────────────────┤
-│  SELECTED: Princess of Persia (2015)   Author: Clive Dent            │  ← detail bar
-│  Tags: custom-story, unaltered-levels  Starting time: 60 min         │
-│  Played: 3 times · Last: 2026-03-10   [▶ PLAY]  [⬇ DOWNLOAD]       │
+│  Princess of Persia (2021) by Clive Dent                             │  ← detail area
+│  Play as a princess! A complete reimagining of the original game     │
+│  with new graphics, new levels, and a new story.                     │
+│                                                                       │
+│  [Enter] Play   [Esc] Back   [D] Download                           │  ← controls
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
+**List columns (left to right):**
+- `[*]` — Currently installed/active entry marker; shown on the "Original Game" entry when no mod is active, or on the active mod
+- `[last_played]` — Last played date (ISO short format: `YYYY-MM-DD`), or blank if never played. Blank for "Original Game" if not tracked
+- **Title** — Mod name (left-aligned, truncated if too long for available width). "Original Game" is always first and does not sort with other entries
+- **Release year** — `creation_year` from metadata (right-aligned); empty for the "Original Game" entry
+
+**Detail area (bottom):**
+- Mod name, year, and primary author
+- Full description text (word-wrapped, scrollable if long)
+- For the "Original Game" entry: static text ("The original Prince of Persia levels, no modifications")
+
+**Cursor** (`▸`) indicates the currently highlighted entry. Only one entry is highlighted at a time.
+
 ### 8.3 Navigation
 
-- **Keyboard**: Arrow keys to navigate grid; Enter to select/play; Escape to return to SDLPoP title screen; `F5` to refresh catalog.
-- **Mouse**: Click to select; double-click to play; scroll to browse.
-- **Gamepad**: D-pad to navigate; A/Cross to play; B/Circle to go back.
+- **Up/Down arrows**: Move cursor through the mod list
+- **Page Up/Page Down**: Scroll one page (number of visible entries) at a time
+- **Enter**: Activate the highlighted entry — swap saves, set `levelset_name` (or clear it for Original Game), return to pause menu so the game starts
+- **Escape**: Return to the pause menu without changing the active mod
+- **D**: Download the highlighted catalog entry if it is not yet locally available (only shown/active when cursor is on an un-downloaded entry)
+- **Gamepad**: D-pad up/down to navigate; A/Cross to activate; B/Circle to go back
 
-### 8.4 Filtering
+Catalog refresh from `mods.xml` is **fully automatic** — it runs in a background thread on application launch (see §9.3) and requires no user action.
 
-Filter state is persisted in the `settings` table between sessions.
+### 8.4 Data Source: Local Mods Only
 
-| Filter | Type | Implementation |
-|--------|------|----------------|
-| PoP version | Dropdown (All / PoP1 / PoP2) | `WHERE pop_version = ?` |
-| Tags | Multi-select checkbox panel | `JOIN tags WHERE tag_name IN (...)` |
-| Year range | Min/max sliders | `WHERE creation_year BETWEEN ? AND ?` |
-| Author name | Free-text | `WHERE author_name LIKE ?` |
-| Has custom graphics | Toggle | `WHERE altered_graphics = 1` |
-| Has custom audio | Toggle | `WHERE altered_audio = 1` |
-| Downloaded only | Toggle | `WHERE is_downloaded = 2` |
-| Min levels changed | Number input | `WHERE levels_changed >= ?` |
-| Sort by | Dropdown | `ORDER BY name|creation_year|enjoyment_score|play_count|last_played_at` |
+The list's **first entry is always "Original Game"** (hardcoded, not from the database). The remaining entries display only mods that are **locally stored** (downloaded and extracted, i.e. `is_downloaded = 2`). Mods that exist only in the catalog but have not been downloaded do not appear in the main list; they can be downloaded via the **D** key.
 
-### 8.5 Screenshot Carousel
+Sorting (applied to all entries except the fixed "Original Game") is by `creation_year DESC, downloaded_at DESC, id DESC`. `creation_year` is the primary sort key (newest first). Within the same year, `downloaded_at` acts as a secondary (hidden) tiebreaker — mods downloaded more recently appear higher. `id` is the final tiebreaker for deterministic ordering.
 
-Each mod card displays a slideshow of up to 3 downloaded screenshots. Screenshots are lazy-loaded from disk using `SDL_LoadBMP`/`IMG_Load` and cached as `SDL_Texture*` in an LRU texture cache (max 64 entries × ~200 KB = \~12 MB GPU memory).
-
-### 8.6 `ui.c` — Key Functions
+### 8.5 `ui.c` — Key Functions
 
 ```c
-// Initialize the UI; call once after SDL is already initialized by SDLPoP
-int ui_init(SDL_Window *window, SDL_Renderer *renderer);
+// Initialize the mod list UI state; call once after SDL is initialized
+int ui_init(SDL_Renderer *renderer);
 
-// Run the mod browser; blocks until user exits the browser
-// Returns the selected mod ID (or NULL if cancelled)
-const char* ui_run_browser(SDL_Window *window, SDL_Renderer *renderer);
+// Render the mod list overlay onto the current frame
+// Called from sdlpopmod_open_mod_list() when the mod list is active
+void ui_render_mod_list(SDL_Renderer *renderer, UIState *s);
 
-// Render a single frame (used in the event loop)
-void ui_render(UIState *s);
+// Handle a keyboard/gamepad event while the mod list is active
+// Returns: UI_RESULT_NONE, UI_RESULT_PLAY(mod_id), or UI_RESULT_BACK
+int ui_handle_event(UIState *s, const SDL_Event *event);
 
 // Destroy all UI resources
 void ui_shutdown(void);
@@ -470,144 +469,210 @@ void ui_shutdown(void);
 
 ---
 
-## 9. SDLPoP Integration — Hook Mechanism
+## 9. SDLPoP Integration — Source Patches
 
-### 9.1 The Hook File: `sdlpopmod_hook.c`
+### 9.1 Patch Strategy
 
-This file is compiled alongside SDLPoP (added to `CMakeLists.txt`). It contains no modifications to existing SDLPoP symbols.
+All integration with SDLPoP's existing code is done through patch files in `sdlpop_patch/`. The patches add "Custom Levels" as a **native menu item** in SDLPoP's own menu system — the same code that renders "Start Game", "Restart Level", etc. also renders and handles "Custom Levels". There are no overlays, no symbol overrides, no constructor hooks.
+
+Three patches are needed:
+
+1. **`CMakeLists.patch`** — Adds sdlpopmod source files and dependencies to the build.
+2. **`menu.patch`** — Adds "Custom Levels" to SDLPoP's menu item array and handler switch.
+3. **`init.patch`** — Adds a `sdlpopmod_init()` call in the startup sequence (after `SDL_Init`).
+
+### 9.2 Menu Patch: `menu.patch`
+
+SDLPoP's **pause menu** is implemented with a menu item array and a switch statement. The patch inserts one entry into the pause-menu array (not the title/start-game menu) and adds the corresponding dispatch case.
+
+**Placement**: "Custom Levels" is inserted **between "Restart Level" and "Settings"** in the pause menu. The exact array index must be verified from the current `main` branch of the SDLPoP repository (`seg000.c` or equivalent), since line numbers are not fixed.
+
+**Conceptual patch** (targets the pause-menu item array; exact lines TBC from source study):
+
+```c
+// --- In the PAUSE menu item array definition ---
+// Existing items (pause menu):
+//   "Restart Level", "Settings", ...
+// Patch inserts after "Restart Level":
++   "Custom Levels",
+
+// --- In the pause menu selection handler ---
+// Existing cases:
+//   case PAUSE_MENU_RESTART: ...
+//   case PAUSE_MENU_SETTINGS: ...
+// Patch inserts between them:
++   case PAUSE_MENU_CUSTOM_LEVELS:
++       sdlpopmod_open_mod_list();
++       break;
+```
+
+Because "Custom Levels" is a real entry in the menu array, SDLPoP's own code handles:
+- Rendering the text using the game's native font and colors
+- Highlight/cursor movement via Up/Down keys
+- Selection via Enter
+- Gamepad navigation
+
+No shadow cursor tracking or rendering override is needed.
+
+### 9.3 Init Patch: `init.patch`
+
+Two function calls are added to SDLPoP's initialization sequence:
+
+```c
+// --- In SDLPoP's main() or init function, after SDL_Init() ---
++   sdlpopmod_init();  // opens database, resolves data dir, starts background sync
+```
+
+`sdlpopmod_init()` is safe to call immediately after `SDL_Init()` — it opens the database, resolves the data directory, and spawns a background SDL thread that fetches and processes `mods.xml`. No SDL rendering occurs during init. The mod list UI is initialized lazily on first call to `sdlpopmod_open_mod_list()`.
+
+### 9.4 The Entry Point: `sdlpopmod_hook.c`
+
+Despite its name (retained for continuity), this file is no longer a "hook" — it's the sdlpopmod entry point called directly by patched SDLPoP code. It provides two public functions:
 
 ```c
 // sdlpopmod_hook.c
-// Compiled as part of the SDLPoP binary via CMakeLists.txt patch.
-// No existing SDLPoP source file is modified.
+// Called from patched SDLPoP source. Provides init and mod list entry points.
 
 #include "SDL.h"
 #include "sdlpopmod_hook.h"
 #include "database.h"
 #include "ui.h"
+#include "saves.h"
+#include "ini_manager.h"
 
-// Custom SDL event type registered at startup
-static Uint32 SDLPOPMOD_EVENT_OPEN_BROWSER = 0;
+static UIState g_ui_state;
+static int     g_initialized = 0;
 
-// State: has the user navigated to the "Mods" option?
-static int g_mods_option_selected = 0;
-
-// SDL event filter: intercepts title-screen navigation
-static int event_filter(void *userdata, SDL_Event *event) {
-    (void)userdata;
-
-    // We watch for the key sequence that would mean "Mods" menu item activated.
-    // The actual detection strategy is described in §9.2.
-    if (event->type == SDL_KEYDOWN) {
-        if (g_mods_option_selected && event->key.keysym.sym == SDLK_RETURN) {
-            // Push a user event to open the mod browser
-            SDL_Event open_ev;
-            SDL_zero(open_ev);
-            open_ev.type = SDLPOPMOD_EVENT_OPEN_BROWSER;
-            SDL_PushEvent(&open_ev);
-            g_mods_option_selected = 0;
-            return 0; // suppress the original Enter keypress
-        }
-        // Other title-screen key logic (see §9.2)
-    }
-    return 1; // pass all other events through
-}
-
-// Runs before main(); initializes sdlpopmod subsystems
-__attribute__((constructor))
-static void sdlpopmod_init(void) {
-    // Must be called after SDL_Init; defer actual SDL work to first event
-    // by registering the filter (SDL_SetEventFilter is safe before SDL_Init)
-    SDLPOPMOD_EVENT_OPEN_BROWSER = SDL_RegisterEvents(1);
-    SDL_SetEventFilter(event_filter, NULL);
-
-    // Initialize database (non-SDL; safe to call early)
+// Called once from SDLPoP's main(), after SDL_Init.
+// Opens the database and starts a background sync thread.
+void sdlpopmod_init(void) {
     const char *data_dir = sdlpopmod_resolve_data_dir();
     db_open(data_dir);
-
-    // Schedule a background refresh of mods.xml (non-blocking)
-    sdlpopmod_schedule_catalog_refresh();
+    g_initialized = 1;
+    // Spawn background thread to fetch mods.xml and update catalog.
+    // Non-blocking: the game continues normally; catalog updates arrive silently.
+    SDL_CreateThread(sdlpopmod_sync_thread, "sdlpopmod_sync", (void*)data_dir);
 }
-```
 
-### 9.2 Title Screen Menu Extension Strategy
+// Called from the menu handler when "Custom Levels" is selected.
+// Runs its own event loop to display the mod list.
+// Returns when the user either selects a mod (and it's activated)
+// or presses Escape to go back to the menu.
+void sdlpopmod_open_mod_list(void) {
+    if (!g_initialized) return;
 
-SDLPoP's title screen (implemented in `seg000.c` around `draw_title_screen()`) renders the main menu options (Story, Practice, etc.) using static arrays. Since we cannot modify that code, the Mods menu entry is injected visually using the **SDL render layer**:
+    SDL_Window   *window   = /* obtained from SDLPoP globals */;
+    SDL_Renderer *renderer = /* obtained from SDLPoP globals */;
 
-1. After SDLPoP renders its frame, the event filter detects that the current game state is `Gamestate_title` (value `0`, a constant defined in SDLPoP's headers, which we can include read-only).
-2. In the event filter's `SDL_RENDER_TARGETS_RESET` callback (or, more reliably, by hooking `SDL_RenderPresent` via the approach below), a "MODS" option is drawn below the existing menu.
-3. The Up/Down key tracking in the filter detects when the highlight moves to the "MODS" position.
+    ui_init_mod_list(&g_ui_state);
 
-**Hooking `SDL_RenderPresent` without source modification**: `SDL_RenderPresent` is a standard SDL2 symbol. On all platforms, we can provide a **strong override** of this symbol in our hook file. Since our `.c` file is compiled and linked *after* the SDL2 shared library, the linker will prefer our definition at compile time, while we call the real one via `dlsym(RTLD_NEXT, "SDL_RenderPresent")` on Linux/macOS, or via an import-by-ordinal trick on Windows.
+    int running = 1;
+    while (running) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT) {
+                running = 0;
+                break;
+            }
+            int result = ui_handle_event(&g_ui_state, &event);
+            if (result == UI_RESULT_BACK) {
+                running = 0; // return to menu
+            } else if (result == UI_RESULT_PLAY) {
+                const char *mod_id = g_ui_state.selected_mod_id;
+                saves_swap_in(mod_id);
+                ini_set_levelset(mod_id);
+                db_record_play_start(mod_id);
+                running = 0;
+                // SDLPoP's menu handler resumes; the game starts
+                // with the configured levelset on the next frame
+            }
+        }
 
-```c
-// Override SDL_RenderPresent to inject the Mods menu item overlay
-void SDL_RenderPresent(SDL_Renderer *renderer) {
-    // Call real implementation first
-    static void (*real_RenderPresent)(SDL_Renderer*) = NULL;
-    if (!real_RenderPresent)
-        real_RenderPresent = (void(*)(SDL_Renderer*)) dlsym(RTLD_NEXT, "SDL_RenderPresent");
-
-    // Draw the Mods option overlay if on the title screen
-    if (sdlpopmod_is_title_screen_active()) {
-        sdlpopmod_draw_mods_option(renderer);
+        // Render the mod list using SDLPoP's renderer
+        ui_render_mod_list(renderer, &g_ui_state);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16); // ~60 fps
     }
 
-    real_RenderPresent(renderer);
+    ui_cleanup_mod_list(&g_ui_state);
 }
 ```
 
-> **Portability note for Windows**: On Windows, `SDL_RenderPresent` is exported from `SDL2.dll`. The override can be achieved by defining the function in the hook DLL and using a `.def` file or `__declspec(dllexport)`, forcing the linker to use the override. A `#ifdef _WIN32` preprocessor block handles the platform difference.
+**Key design points:**
+- `sdlpopmod_open_mod_list()` runs its own event loop. This is safe because SDLPoP's menu handler is already in a blocking call — it waits for the player to select a menu item. Our function simply takes over that wait.
+- SDLPoP's `SDL_Window*` and `SDL_Renderer*` are accessible as globals (they're defined in SDLPoP's source and declared `extern` in our header).
+- When the player selects a mod by pressing Enter, saves are swapped and the INI is configured *before* returning. SDLPoP then proceeds to start the game with the new `levelset_name`.
+- When the player presses Escape, we simply return, and SDLPoP's menu code resumes normally.
 
-> **Stability guarantee**: This hook depends only on `SDL_RenderPresent` being called by SDLPoP (which is guaranteed as long as SDLPoP uses SDL2 for rendering) and on the existence of the title-screen game-state constant. The constant's value is stable across SDLPoP versions and is read from SDLPoP's own `common.h` header (included read-only).
-
-### 9.3 Detecting the Title Screen State
-
-SDLPoP exposes a global `gamestate` variable (type `int`) in `types.h`. The hook reads its value to determine when display of the title screen is active. Since this header is included read-only (not modified), future SDLPoP versions that rename this variable would require only a one-line update to the hook header `sdlpopmod_hook.h`.
+### 9.5 Header: `sdlpopmod_hook.h`
 
 ```c
-// sdlpopmod_hook.h — read-only reference to SDLPoP internals
-// This header is NOT generated; it is maintained manually and updated
-// when SDLPoP changes the symbols we depend on.
-// Currently depends on: gamestate (int), Gamestate_title (0)
+// sdlpopmod_hook.h — public API called from patched SDLPoP code
 
-extern int gamestate;     // defined in SDLPoP's globals.c
-#define GAMESTATE_TITLE 0 // defined in SDLPoP's common.h
+#ifndef SDLPOPMOD_HOOK_H
+#define SDLPOPMOD_HOOK_H
+
+// Initialize sdlpopmod subsystems. Call after SDL_Init().
+void sdlpopmod_init(void);
+
+// Open the mod list. Called from the menu handler.
+// Blocks until the user selects a mod or presses Escape.
+void sdlpopmod_open_mod_list(void);
+
+#endif
 ```
 
-### 9.4 Mod Browser Invocation Flow
+### 9.6 Accessing SDLPoP Globals
+
+The mod list renderer needs SDLPoP's `SDL_Window*` and `SDL_Renderer*`. These are global variables in SDLPoP's source (typically in `seg009.c` or `main.c`). Our header declares them as `extern`:
+
+```c
+// In sdlpopmod_hook.c or a shared header
+extern SDL_Window   *window_;    // SDLPoP's window (name TBC from source)
+extern SDL_Renderer *renderer_;  // SDLPoP's renderer (name TBC from source)
+```
+
+The exact variable names need to be verified from SDLPoP's source. This is the only coupling to SDLPoP internals beyond the menu patch.
+
+### 9.7 Activation Flow
 
 ```
-Title screen displayed
+Game is running; player opens the pause menu
     ↓
-sdlpopmod_draw_mods_option() draws "MODS" item via SDL_RenderPresent override
+SDLPoP renders pause menu items: "Restart Level" / "Custom Levels" / "Settings" / ...
     ↓
-User navigates to "MODS" and presses Enter
+Player navigates to "Custom Levels" and presses Enter
     ↓
-event_filter suppresses Enter, pushes SDLPOPMOD_EVENT_OPEN_BROWSER
+SDLPoP's menu handler dispatches → case MENU_CUSTOM_LEVELS:
     ↓
-SDLPoP's main event loop receives SDLPOPMOD_EVENT_OPEN_BROWSER
-    ↓  (SDLPoP doesn't know this event; ignores it)
+sdlpopmod_open_mod_list() is called
     ↓
-event_filter's userdata thread picks up the event (secondary event loop
-    inside the filter thread), calls ui_run_browser()
-    ↓ (full-screen mod browser replaces SDLPoP rendering)
-User selects a mod and presses "PLAY"
+Mod list event loop runs (renders mod list, handles input)
     ↓
-ui_run_browser() returns the selected mod ID
+Player selects a mod → saves_swap_in(), ini_set_levelset()
+  OR
+Player selects "Original Game" → saves_swap_out(), ini_clear_levelset()
+  OR
+Player presses Escape → no-op
     ↓
-Hook: saves_swap_in(mod_id), ini_set_levelset(mod_id), db_record_play_start(mod_id)
+sdlpopmod_open_mod_list() returns
     ↓
-Hook: SDL_PushEvent(synthesized "start game" keypress)
+SDLPoP's pause menu handler resumes
     ↓
-SDLPoP's main loop starts the game with the configured levelset
-    ↓
-[Game runs]
-    ↓
-Player exits to title screen
-    ↓
-Hook detects return to title screen, calls saves_swap_out(mod_id)
+If a mod/Original was selected: player exits game to menu; on next "Start", new levelset loads
+If Escape: pause menu continues normally
 ```
+
+### 9.8 Save Swap on Return to Menu
+
+When the game ends and the player returns to the menu, saves need to be swapped out. This requires a small addition to the init patch — a call to `sdlpopmod_on_return_to_menu()` at the point where SDLPoP transitions back to the menu state:
+
+```c
+// --- In SDLPoP's "return to menu" code path ---
++   sdlpopmod_on_return_to_menu();  // swaps saves back
+```
+
+This function checks if a mod was active and, if so, calls `saves_swap_out()` and restores the original INI settings.
 
 ---
 
@@ -619,7 +684,7 @@ SDLPoP saves games to:
 - `PRINCE.SAV` — main save file
 - `quicksave.bin` — quick save (enabled in SDLPoP.ini)
 
-These paths are configurable in `SDLPoP.ini` via `savefile_location`. The hook reads this ini value to determine the actual paths.
+These paths are configurable in `SDLPoP.ini` via `savefile_location`. The `saves` module reads this ini value to determine the actual paths.
 
 ### 10.2 Per-Mod Save Workflow
 
@@ -689,9 +754,13 @@ Atomic save (write to `SDLPoP.ini.tmp`, then `rename()`) prevents corruption if 
 
 ## 12. Build System Integration
 
-### 12.1 The Patch: `sdlpop_patch/CMakeLists.patch`
+### 12.1 Patch Files: `sdlpop_patch/`
 
-This is the **only change to SDLPoP's repository**. It is delivered as a unified diff:
+All modifications to SDLPoP's source files are delivered as patch files in `sdlpop_patch/`. There are three patches:
+
+#### `CMakeLists.patch` — Build system
+
+Adds sdlpopmod source files and dependencies:
 
 ```diff
 --- a/CMakeLists.txt
@@ -712,20 +781,40 @@ This is the **only change to SDLPoP's repository**. It is delivered as a unified
 +        ../sdlpopmod/src/ini_manager.c
 +        ../sdlpopmod/third_party/sqlite3.c
 +    )
-+    target_link_libraries(SDLPoP PRIVATE ${CURL_LIBRARIES})
 +    find_package(CURL REQUIRED)
++    target_link_libraries(SDLPoP PRIVATE ${CURL_LIBRARIES})
 +    target_include_directories(SDLPoP PRIVATE ../sdlpopmod/src ../sdlpopmod/third_party)
 +    target_compile_definitions(SDLPoP PRIVATE SDLPOPMOD_ENABLED=1)
 +endif()
 ```
 
-The `if(EXISTS ...)` guard ensures that the patch is a no-op if `sdlpopmod/` is not present — the SDLPoP build is unaffected when the mod manager is removed or not yet placed.
+The `if(EXISTS ...)` guard ensures that the patch is a no-op if `sdlpopmod/` is not present — the SDLPoP build is unaffected when the mod manager is removed.
 
-### 12.2 Applying the Patch
+#### `menu.patch` — "Custom Levels" menu entry
+
+Adds "Custom Levels" to the menu item array and a dispatch case in the menu handler. Targets `seg000.c` (or equivalent menu source file). See §9.2 for the conceptual patch content. Exact line numbers depend on the target SDLPoP version.
+
+#### `init.patch` — Initialization and return-to-menu hook
+
+Adds two calls in SDLPoP's main code:
+1. `sdlpopmod_init()` — called after `SDL_Init()` completes.
+2. `sdlpopmod_on_return_to_menu()` — called when the game transitions back to the menu state.
+
+Both patches include `#include "sdlpopmod_hook.h"` at the top of the modified file.
+
+### 12.2 Applying All Patches
 
 ```bash
 cd /path/to/SDLPoP
-patch -p1 < ../sdlpopmod/sdlpop_patch/CMakeLists.patch
+
+# Apply all sdlpopmod patches
+for p in ../sdlpopmod/sdlpop_patch/*.patch; do
+    patch -p1 < "$p"
+done
+
+# Or use the helper script
+bash ../sdlpopmod/sdlpop_patch/apply_patch.sh
+
 mkdir build && cd build
 cmake .. && make -j$(nproc)
 ```
@@ -740,8 +829,6 @@ cmake_minimum_required(VERSION 3.16)
 project(sdlpopmod C)
 
 find_package(SDL2 REQUIRED)
-find_package(SDL2_image REQUIRED)
-find_package(SDL2_ttf REQUIRED)
 find_package(CURL REQUIRED)
 
 add_executable(sdlpopmod
@@ -756,14 +843,14 @@ add_executable(sdlpopmod
 )
 
 target_link_libraries(sdlpopmod PRIVATE
-    SDL2::SDL2 SDL2_image::SDL2_image SDL2_ttf::SDL2_ttf
+    SDL2::SDL2
     ${CURL_LIBRARIES}
 )
 target_include_directories(sdlpopmod PRIVATE src third_party)
 target_compile_definitions(sdlpopmod PRIVATE SDLPOPMOD_STANDALONE=1)
 ```
 
-The standalone binary `sdlpopmod` presents the same mod browser UI, and on "PLAY" it:
+The standalone binary `sdlpopmod` presents the same mod list UI, and on "PLAY" it:
 1. Configures `SDLPoP.ini`
 2. Swaps saves
 3. `exec()`s (or `CreateProcess()`es) `SDLPoP`
@@ -780,7 +867,8 @@ The standalone binary `sdlpopmod` presents the same mod browser UI, and on "PLAY
 - Caches `mods.xml` as `<data_dir>/cache/mods.xml` with a companion `mods.xml.timestamp` file.
 - The XML parser is a simple state-machine SAX parser (300–400 lines of C) scanning for `<mod>`, its child elements, and `</mod>`. No DOM tree is built.
 - All string fields are HTML-entity decoded (`&amp;` → `&`, `&#039;` → `'`, etc.).
-- Thread safety: scraping runs on a background thread using SDL threads (`SDL_CreateThread`). Progress is communicated via an `SDL_mutex`-protected queue that the UI polls each frame.
+- **Automatic background sync**: `sdlpopmod_init()` spawns an SDL thread (`sdlpopmod_sync_thread`) immediately on game launch. The thread fetches `mods.xml` (respecting the 24-hour local cache) and upserts all metadata into the database. The user sees no loading screen — catalog updates are delivered silently. The UI re-queries the database on next entry into the mod list.
+- Thread safety: the background thread and the UI thread share the SQLite database; `PRAGMA journal_mode = WAL` and `SQLITE_OPEN_FULLMUTEX` ensure safe concurrent access.
 
 ### 13.2 `database.c` Implementation Notes
 
@@ -801,18 +889,21 @@ The standalone binary `sdlpopmod` presents the same mod browser UI, and on "PLAY
 
 ### 13.4 `ui.c` Implementation Notes
 
-- The UI is built with direct SDL2 `SDL_Renderer` calls. No third-party immediate-mode GUI library is used, keeping the dependency footprint minimal.
-- A simple retained-mode widget model: `UIWidget` structs with `rect`, `on_click`, `on_key`, and `render` function pointers.
-- Screenshot textures are loaded asynchronously (on a background SDL thread). While loading, a placeholder "dungeon tile" pattern is shown.
-- The font is loaded from `assets/font_ui.ttf` using `SDL2_ttf`. If the font file is absent, the UI falls back to SDL2's built-in 8×8 bitmap font.
-- All UI strings are UTF-8. `SDL2_ttf`'s `TTF_RenderUTF8_Blended` handles Unicode mod names.
+- The mod list UI is rendered using direct SDL2 `SDL_Renderer` calls (`SDL_RenderDrawRect`, `SDL_RenderFillRect`, and text rendering via SDLPoP's own font functions).
+- No widget framework — the mod list is a single scrollable list rendered procedurally from the database query results.
+- When compiled as part of SDLPoP (the primary mode), text rendering uses SDLPoP's own bitmap font functions for native visual consistency. When running standalone, a minimal built-in bitmap font is used.
+- The `UIState` struct holds: cursor position, scroll offset, cached mod list (array of `ModListEntry` structs loaded from SQLite), and the currently selected mod description.
+- The first entry is always the synthetic **"Original Game"** record (hardcoded, not from the database). It bears the `[*]` marker when `active_mod_id` in the `settings` table is NULL.
+- The mod list is re-queried from the database only on entry, not every frame. The cached array (excluding the fixed first entry) is sorted by `creation_year DESC, downloaded_at DESC, id DESC`.
+- Description text in the detail area is word-wrapped at render time based on available width.
 
 ### 13.5 `sdlpopmod_hook.c` Implementation Notes
 
-- The `__attribute__((constructor))` entry point runs very early. It must not call any SDL function that requires SDL to be initialized. It only: (a) calls `SDL_SetEventFilter`, (b) calls `db_open` (pure C, no SDL), (c) stores a flag.
-- Full initialization (registering the `SDL_RenderPresent` override, loading UI resources) is deferred to the first time `GAMESTATE_TITLE` is detected.
-- A compile-time check (`#ifndef SDLPOPMOD_ENABLED ... #error`)  prevents this file from being compiled without the CMakeLists.txt patch.
-- The `SDL_RenderPresent` override is conditionally compiled (`#ifdef __linux__` / `#elif defined(_WIN32)` / `#elif defined(__APPLE__)`).
+- `sdlpopmod_init()` is called from patched SDLPoP `main()` after `SDL_Init()` completes. It opens the database, resolves the data directory, and spawns a background SDL thread (`sdlpopmod_sync_thread`) to fetch and process `mods.xml`. No `__attribute__((constructor))` or event filter tricks.
+- `sdlpopmod_open_mod_list()` is called from the patched **pause menu** handler when the player selects "Custom Levels" (positioned between "Restart Level" and "Settings"). It runs its own event loop using `SDL_PollEvent`, renders the mod list via SDLPoP's `SDL_Renderer`, and returns when the player selects an entry or presses Escape.
+- `sdlpopmod_on_return_to_menu()` is called from a patched "return to menu" code path. It swaps saves back and restores the original INI if a mod was active.
+- A compile-time check (`#ifndef SDLPOPMOD_ENABLED ... #error`) prevents this file from being compiled without the patches applied.
+- No platform-specific symbol interposition — all integration is via direct function calls from patched code.
 
 ---
 
@@ -838,63 +929,65 @@ The standalone binary `sdlpopmod` presents the same mod browser UI, and on "PLAY
 **Goal**: Fetch, parse, and store mod metadata locally.
 
 - [ ] Set up `sdlpopmod/` project skeleton with `CMakeLists.txt`
-- [ ] Implement `scraper_fetch_mods_xml()` using libcurl (HTTPS, certificate validation, caching)
+- [ ] Implement `scraper_fetch_mods_xml()` using libcurl (HTTPS, certificate validation, 24-hour cache)
 - [ ] Implement XML SAX parser for `mods.xml` into `ModMetadata` struct array
 - [ ] Implement `database.c`: SQLite schema creation, migration, upsert for all tables
 - [ ] Implement `downloader_download_mod()`: ZIP download with resume, `.part` file
 - [ ] Implement `downloader_extract()`: `miniz`-based extraction with security checks
-- [ ] Implement `scraper_download_screenshots()`
+- [ ] Implement `sdlpopmod_sync_thread()`: background SDL thread that fetches `mods.xml` and upserts all metadata; called from `sdlpopmod_init()`
 - [ ] CLI test harness: `sdlpopmod --sync` to fetch and store all metadata, `sdlpopmod --download <id>` to download one mod
 - [ ] Unit tests: XML parser edge cases, path traversal detection, INI read/write
 
 **Deliverable**: Command-line tool that syncs the full mod catalog and downloads mods on request.
 
-### Phase 2 — SDL2 UI (Weeks 3–4)
+### Phase 2 — In-Menu Mod List UI (Weeks 3–4)
 
-**Goal**: Standalone graphical mod browser.
+**Goal**: Text-based mod list rendered within the game menu.
 
-- [ ] Implement `ui.c` widget system (label, button, grid, scrollbar)
-- [ ] Implement mod grid with lazy screenshot loading
-- [ ] Implement filter/search bar with live SQL query
-- [ ] Implement detail panel (description, metadata, play stats)
-- [ ] Implement standalone launcher mode (`SDLPOPMOD_STANDALONE=1`): configure ini, swap saves, exec SDLPoP
-- [ ] Keyboard and mouse navigation
+- [ ] Implement `ui.c` mod list rendering (scrollable text list using SDL_Renderer)
+- [ ] Implement mod detail area (description, author, year at bottom of screen)
+- [ ] Implement fixed "Original Game" first entry in `UIState` (synthetic, not from DB; clears levelset on activation)
+- [ ] Implement list sorting (`creation_year DESC, downloaded_at DESC, id DESC`)
+- [ ] Implement `UIState` management (cursor, scroll offset, cached query results)
+- [ ] Keyboard navigation (Up/Down, PgUp/PgDn, Enter, Escape, D for catalog download)
 - [ ] Basic gamepad support (SDL2 joystick API)
+- [ ] Standalone launcher mode (`SDLPOPMOD_STANDALONE=1`): configure ini, swap saves, exec SDLPoP
 
-**Deliverable**: `sdlpopmod` standalone executable that browsers mods and launches SDLPoP.
+**Deliverable**: Working mod list UI that can be tested standalone and within the patched SDLPoP build.
 
 ### Phase 3 — SDLPoP Integration (Weeks 5–6)
 
-**Goal**: In-game "Mods" menu entry accessible from SDLPoP's title screen.
+**Goal**: "Custom Levels" as a native entry between "Restart Level" and "Settings" in SDLPoP's **pause menu** via source patches. Targets the current `main` branch of https://github.com/NagyD/SDLPoP.
 
-- [ ] Implement `sdlpopmod_hook.c`: constructor function, event filter, `SDL_RenderPresent` override
-- [ ] Implement `sdlpopmod_draw_mods_option()`: renders blended "MODS" text on title screen
-- [ ] Implement gamestate detection via `extern int gamestate`
-- [ ] Author and test `CMakeLists.patch`
-- [ ] Test hook with SDLPoP on Linux, Windows, macOS
-- [ ] Handle edge cases: SDLPoP compiled without `sdlpopmod`, different SDLPoP versions
+- [ ] Study SDLPoP's current `main` branch source: identify pause-menu item array, handler dispatch, `SDL_Window`/`SDL_Renderer` global names, and initialization sequence
+- [ ] Write `menu.patch`: insert "Custom Levels" between "Restart Level" and "Settings" in the pause-menu array + dispatch case calling `sdlpopmod_open_mod_list()`
+- [ ] Write `init.patch`: add `sdlpopmod_init()` call after `SDL_Init()` and `sdlpopmod_on_return_to_menu()` at menu-return transition
+- [ ] Implement `sdlpopmod_hook.c`: `sdlpopmod_init()`, `sdlpopmod_open_mod_list()`, `sdlpopmod_on_return_to_menu()`
+- [ ] Test `sdlpopmod_open_mod_list()` event loop: renders mod list, handles input, returns cleanly
+- [ ] Verify patches apply cleanly to latest SDLPoP release
+- [ ] Test on Linux, Windows, macOS
+- [ ] Document patch application in `sdlpop_patch/apply_patch.sh`
 
-**Deliverable**: Patched SDLPoP build with integrated "Mods" menu entry.
+**Deliverable**: Patched SDLPoP build with "Custom Levels" as a native menu item.
 
 ### Phase 4 — Save Management (Week 7)
 
 **Goal**: Per-mod save game isolation.
 
 - [ ] Implement `saves.c`: backup, swap-in, swap-out functions
-- [ ] Integrate save swap into the "PLAY" and "return to title" flow
+- [ ] Integrate save swap into the "activate mod" and "return to menu" flow
 - [ ] Handle original game saves preservation
 - [ ] Test: save in mod A, switch to mod B, return to mod A — progress preserved
 
 **Deliverable**: Save game isolation working across mod switches.
 
-### Phase 5 — Background Sync and Polish (Week 8)
+### Phase 5 — Polish and Packaging (Week 8)
 
-**Goal**: Background catalog refresh, UX polish, packaging.
+**Goal**: UX polish and packaging.
 
-- [ ] Background SDL thread for `mods.xml` refresh (non-blocking during gameplay)
-- [ ] "New mods available" notification badge on title screen Mods option
-- [ ] Download queue with progress UI (per-mod progress bars)
-- [ ] Export `CMakeLists.patch` as a clean unified diff with apply instructions
+- [ ] "New mods available" count badge visible on "Custom Levels" pause-menu text (if background sync found new entries since last open)
+- [ ] Download progress feedback within the mod list (inline status text per entry)
+- [ ] Export all patches as clean unified diffs with apply instructions
 - [ ] Write `README.md` for the extension
 - [ ] Packaging: Linux AppImage / Windows zip / macOS app bundle alongside SDLPoP
 
@@ -908,10 +1001,11 @@ The standalone binary `sdlpopmod` presents the same mod browser UI, and on "PLAY
 |-------|-------|
 | **`modsu.xml`** | The site exposes `modsu.xml` as an incremental updates feed. Phase 5 should parse this to avoid re-downloading the full `mods.xml` every session |
 | **PoP2 mod support** | The schema stores `pop_version`; the UI currently filters to PoP1. PoP2 mods need a different executable; future work |
-| **Ratings and comments** | `mods.xml` includes `f_enjoyment`, `f_difficulty`, and comments. A future "Reviews" sub-panel could display these |
+| **Ratings and comments** | `mods.xml` includes `f_enjoyment`, `f_difficulty`, and comments. Could be shown in the detail area as secondary metadata |
 | **Mod verification / integrity** | popot.org does not publish checksums; a future version could compute and store SHA-256 of the downloaded ZIP on first download for local integrity checks |
-| **Replay support** | popot.org supports replay uploads per mod. A future "Replays" panel could list and download replays, feeding them to SDLPoP's built-in replay player |
+| **Replay support** | popot.org supports replay uploads per mod. A future extension could list and download replays, feeding them to SDLPoP's built-in replay player |
 | **Offline installation** | Support copying a collection of pre-downloaded ZIPs into `mods/` without network access — useful for curated bundles |
 | **Automatic mod updates** | Track mod versions (re-download if the remote ZIP is newer than the local `downloaded_at`) |
-| **Search API** | The site has `?action=Search`; while `mods.xml` covers the full catalog locally, future server-side search could accelerate filtering for very large catalogs |
-| **Windows DLL hook** | The `SDL_RenderPresent` override on Windows requires a `.def` export file or `__declspec(dllexport)`. This needs a Windows-specific `sdlpopmod_hook_win32.c` variant |
+| **Filtering / search** | The current design shows all local mods in a flat list. If the local collection grows very large, a future version could add text search or tag filtering within the list |
+| **Target SDLPoP version** | Patches target the current `main` branch of https://github.com/NagyD/SDLPoP at the time of authoring (no specific release tag required). Global variable names (`SDL_Window*`, `SDL_Renderer*`, `gamestate`), pause-menu item array location, and initialization sequence must be verified from the live source before writing the patches |
+| **Patch maintenance across versions** | When SDLPoP's `main` branch changes menu structure or global variable names, patches may need rebasing. Because all three patches total ~15 lines, conflicts are expected to be trivial. The `apply_patch.sh` script should print a warning if patch application fails |
