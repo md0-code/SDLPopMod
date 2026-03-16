@@ -40,7 +40,7 @@ static int ini_reserve(IniDoc *doc, int count) {
     return 0;
 }
 
-IniDoc *ini_create(void) {
+IniDoc *spm_ini_create(void) {
     return (IniDoc *)calloc(1, sizeof(IniDoc));
 }
 
@@ -59,7 +59,7 @@ static IniEntry *ini_find_entry(IniDoc *doc, const char *section, const char *ke
     return NULL;
 }
 
-IniDoc *ini_load(const char *path) {
+IniDoc *spm_ini_load(const char *path) {
     char *content;
     char *cursor;
     IniDoc *doc;
@@ -67,14 +67,14 @@ IniDoc *ini_load(const char *path) {
 
     content = util_read_file(path, NULL);
     if (!content) {
-        return ini_create();
+        return spm_ini_create();
     }
 
-    doc = ini_create();
+    doc = spm_ini_create();
     current_section = util_strdup("");
     if (!doc || !current_section) {
         free(content);
-        ini_free(doc);
+        spm_ini_free(doc);
         free(current_section);
         return NULL;
     }
@@ -111,7 +111,7 @@ IniDoc *ini_load(const char *path) {
             current_section = util_strdup(trimmed + 1);
             if (!current_section) {
                 free(content);
-                ini_free(doc);
+                spm_ini_free(doc);
                 return NULL;
             }
             continue;
@@ -123,7 +123,7 @@ IniDoc *ini_load(const char *path) {
                 continue;
             }
             *eq = '\0';
-            ini_set(doc, util_trim(current_section), util_trim(trimmed), util_trim(eq + 1));
+            spm_ini_set(doc, util_trim(current_section), util_trim(trimmed), util_trim(eq + 1));
         }
     }
 
@@ -132,12 +132,12 @@ IniDoc *ini_load(const char *path) {
     return doc;
 }
 
-const char *ini_get(IniDoc *doc, const char *section, const char *key) {
+const char *spm_ini_get(IniDoc *doc, const char *section, const char *key) {
     IniEntry *entry = ini_find_entry(doc, section, key);
     return entry ? entry->value : NULL;
 }
 
-void ini_set(IniDoc *doc, const char *section, const char *key, const char *value) {
+void spm_ini_set(IniDoc *doc, const char *section, const char *key, const char *value) {
     IniEntry *entry;
 
     if (!doc || !section || !key) {
@@ -169,7 +169,7 @@ void ini_set(IniDoc *doc, const char *section, const char *key, const char *valu
     entry->value = util_strdup(value);
 }
 
-int ini_save(IniDoc *doc, const char *path) {
+int spm_ini_save(IniDoc *doc, const char *path) {
     FILE *fp;
     int i;
     char *tmp_path;
@@ -245,7 +245,7 @@ cleanup:
     return result;
 }
 
-void ini_free(IniDoc *doc) {
+void spm_ini_free(IniDoc *doc) {
     int i;
     if (!doc) {
         return;

@@ -63,15 +63,15 @@ int saves_init(const char *data_dir, const char *ini_path) {
     g_saves_root = NULL;
     g_active_save_dir = NULL;
 
-    doc = ini_load(ini_path);
+    doc = spm_ini_load(ini_path);
     ini_dir = util_parent_dir(ini_path);
     if (!doc || !ini_dir) {
-        ini_free(doc);
+        spm_ini_free(doc);
         free(ini_dir);
         return -1;
     }
 
-    savefile_location = ini_get(doc, "general", "savefile_location");
+    savefile_location = spm_ini_get(doc, "general", "savefile_location");
     if (savefile_location && *savefile_location) {
         if (savefile_location[0] == '/') {
             save_dir = util_strdup(savefile_location);
@@ -86,7 +86,7 @@ int saves_init(const char *data_dir, const char *ini_path) {
     g_active_save_dir = save_dir;
     save_dir = NULL;
 
-    ini_free(doc);
+    spm_ini_free(doc);
     free(ini_dir);
 
     if (!g_saves_root || !g_active_save_dir) {

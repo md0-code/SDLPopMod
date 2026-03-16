@@ -9,7 +9,7 @@
 5. [Data Sources and Scraping Layer](#5-data-sources-and-scraping-layer)
 6. [Database Schema](#6-database-schema)
 7. [Download and Extraction Pipeline](#7-download-and-extraction-pipeline)
-8. [UI Layer: Mod Browser](#8-ui-layer-mod-browser)
+8. [UI Layer: In-Menu Mod List](#8-ui-layer-in-menu-mod-list)
 9. [SDLPoP Integration — Hook Mechanism](#9-sdlpop-integration--hook-mechanism)
 10. [Save Game Management](#10-save-game-management)
 11. [SDLPoP.ini and Levelset Configuration](#11-sdlpopini-and-levelset-configuration)
@@ -35,8 +35,8 @@
 | R1 | Scrape and mirror all mods from `https://www.popot.org/xml/mods.xml` (the official machine-readable feed) |
 | R2 | Download ZIP archives and screenshots; unpack to a local `mods/` folder with per-mod subdirectories |
 | R3 | Maintain a local SQLite database of mod metadata, play counts, and last-play timestamps |
-| R4 | Provide a graphical mod browser (SDL2-rendered, palace/dungeon aesthetic) accessible from SDLPoP's title screen as a new "**Mods**" menu entry |
-| R5 | Filter/search mods by tag, author, year, difficulty, altered-content type, and number of levels |
+| R4 | Add a "**Custom Levels**" entry to SDLPoP's existing main/pause menu that opens a list of all locally stored mods, ordered by release date (descending), showing title, installed marker, last-played date, release date, and description |
+| R5 | Allow the player to select and activate a mod directly from the in-menu list; the list is rendered within the existing menu flow, not as a separate screen |
 | R6 | Maintain per-mod save game slots, swapped in/out transparently when a mod is selected or the player returns to the menu |
 
 ### Non-Functional Requirements
@@ -57,21 +57,31 @@
 
 SDLPoP is a single-executable C application. "Not touching source files" rules out direct function-body edits. However, several standard C/CMake techniques allow safe injection:
 
-### Chosen Approach: SDL2 `SDL_SetEventFilter` + Dedicated Hook Source File
+### Chosen Approach: Menu-Integrated Hook via `SDL_RenderPresent` Override + Event Filter
 
-The integration point is SDLPoP's main event loop. SDL2 allows any code to register a global event filter via `SDL_SetEventFilter()`. A C constructor function (GCC/Clang attribute `__attribute__((constructor))`) in a new file runs automatically when the process starts, before `main()`, and installs the event filter. This filter intercepts the keypresses that navigate the title-screen menu and injects a synthetic SDL_USEREVENT to open the mod browser when the player selects "Mods".
+The goal is to embed "Custom Levels" seamlessly into SDLPoP's existing main menu and pause menu, rather than launching a separate mod browser screen. The integration uses two complementary techniques:
+
+1. **`SDL_RenderPresent` override** — Our hook file provides a strong symbol for `SDL_RenderPresent`. After forwarding the call to the real implementation (resolved via `dlsym(RTLD_NEXT, ...)` on Linux/macOS), the override draws the "Custom Levels" menu item when the game is on the main or pause menu. When the user activates "Custom Levels", the same override renders the mod list view directly, using SDLPoP's existing SDL_Renderer — no window switch, no separate screen.
+
+2. **`SDL_SetEventFilter`** — A global event filter registered via a `__attribute__((constructor))` function intercepts keyboard/gamepad events to handle navigation within the "Custom Levels" list (scrolling, selection, back) and suppresses events that would otherwise fall through to SDLPoP's own menu handler while the mod list is active.
+
+The mod list is rendered as a simple text-based interface that matches the aesthetic of SDLPoP's menus — same color palette, same rendering context. This makes it feel like a natural extension of the game's UI rather than a bolted-on external tool.
 
 **Advantages:**
 - `__attribute__((constructor))` is supported on GCC (Linux), Clang (macOS/Linux), and MSVC equivalents (`#pragma section(".CRT$XCU")`).
-- The event filter approach is entirely independent of SDLPoP's menu layout version.
+- The mod list lives inside the same rendering pass as the menu — no full-screen takeover, no separate event loop.
 - No linker wrapping (`--wrap`) needed, avoiding fragility to symbol name changes.
-- If SDLPoP's menu changes, only the key/event matching constant in the hook needs updating.
+- If SDLPoP's menu changes, only the position/offset constants in the hook need updating.
 
-### Alternative Considered: Standalone Companion App
+### Alternative Considered (and Rejected): Standalone Companion App
 
-A fully separate executable (a "launcher") was also evaluated. While it would be even more decoupled, it cannot provide an **in-game** menu experience — the player would need to exit SDLPoP and use a separate application. Since the requirement calls for "a new menu section", the event-filter hook approach is preferred. The standalone launcher is retained as a fallback for platforms where constructor attributes are unavailable.
+A fully separate executable (a "launcher") was also evaluated. While it would be even more decoupled, it cannot provide an **in-game** menu experience — the player would need to exit SDLPoP and use a separate application. Rejected.
 
-### Alternative Considered: `LD_PRELOAD` / Dynamic Library Shim
+### Alternative Considered (and Rejected): Separate Full-Screen Mod Browser
+
+An earlier design called for a dedicated SDL2-rendered mod browser with screenshot grids, filter bars, and a detail panel — essentially a full application screen replacing SDLPoP's display. This was rejected in favor of embedding the mod list directly within the existing menu flow. The separate browser approach created a jarring context switch; the menu-integrated list is simpler, more cohesive, and requires less UI code.
+
+### Alternative Considered (and Rejected): `LD_PRELOAD` / Dynamic Library Shim
 
 This approach (preloading a shared library to override SDL2 symbols) works on Linux but is fragile on Windows and macOS, and is harder to package. Ruled out on portability grounds.
 
@@ -104,10 +114,6 @@ sdlpopmod/                              ← root of this extension
 │   ├── ini_manager.h
 │   └── launcher.c                      ← standalone fallback launcher
 │
-├── assets/
-│   ├── font_ui.ttf                     ← pixel/bitmap font for UI
-│   └── ui_sprites.png                  ← UI chrome sprites (borders, icons)
-│
 └── third_party/
     ├── sqlite3.c                       ← amalgamation, bundled to avoid dep
     └── sqlite3.h
@@ -128,14 +134,11 @@ At startup, `sdlpopmod` resolves a data directory. Priority order:
 │   ├── 0000156/                        ← one directory per mod ID
 │   │   ├── meta.json                   ← cached metadata snapshot
 │   │   ├── archive.zip                 ← original downloaded ZIP (kept for reinstall)
-│   │   ├── extracted/                  ← unpacked files; SDLPoP reads from here
-│   │   │   ├── LEVELS.DAT
-│   │   │   ├── PRINCE.DAT              ← optional (custom graphics)
-│   │   │   ├── SDLPoP.ini              ← mod-specific ini overrides (if present)
-│   │   │   └── ...
-│   │   └── screenshots/
-│   │       ├── 1.png
-│   │       └── 2.png
+│   │   └── extracted/                  ← unpacked files; SDLPoP reads from here
+│   │       ├── LEVELS.DAT
+│   │       ├── PRINCE.DAT              ← optional (custom graphics)
+│   │       ├── SDLPoP.ini              ← mod-specific ini overrides (if present)
+│   │       └── ...
 │   └── ...
 └── saves/
     ├── 0000156/
@@ -153,7 +156,7 @@ At startup, `sdlpopmod` resolves a data directory. Priority order:
 
 | Component | Library | Rationale |
 |-----------|---------|-----------|
-| GUI rendering | `SDL2` + `SDL2_image` + `SDL2_ttf` | Already used by SDLPoP; no new binary dep |
+| GUI rendering | `SDL2` (already linked by SDLPoP) | The mod list is rendered using SDLPoP's existing `SDL_Renderer`; no additional GUI libraries needed |
 | HTTP transfer | `libcurl` | Mature, cross-platform, supports HTTPS, resume |
 | XML parsing | Custom minimal SAX parser (no external dep) OR `expat` | `mods.xml` has simple structure; bundled expat if needed |
 | Database | `SQLite3` (amalgamation bundled) | Zero deployment friction |
@@ -165,6 +168,7 @@ At startup, `sdlpopmod` resolves a data directory. Priority order:
 
 - `libcurl` is the only non-trivial new system dependency. On most desktop Linux distros it is already installed. On Windows, it ships as a DLL alongside the extension. A fallback "download via browser" mode (where the user manually places ZIPs in `mods/<id>/archive.zip`) is provided for environments where network access is blocked.
 - `miniz` is a public-domain, single-header ZIP library. Bundling it eliminates `libzip`/`zlib` versioning issues.
+- **No `SDL2_image` or `SDL2_ttf` dependency**: The mod list UI uses SDLPoP's own text rendering functions (which already handle the game's bitmap font). This eliminates two external dependencies and ensures visual consistency with the game's existing menus.
 
 ---
 
@@ -218,15 +222,13 @@ Each `<mod>` element in `mods.xml` contains:
 
 ```
 ZIP:         https://www.popot.org/custom_levels/software/{s_number}.zip
-Screenshot:  https://www.popot.org/custom_levels/screenshots/{s_number}_{n}.png
-             where n = 1 .. i_screenshots
 ```
 
 #### Scraping Etiquette
 
 - Fetch `mods.xml` at most once per session; cache it locally with a timestamp.
 - Re-fetch only if the local copy is older than 24 hours (`mods.xml` is updated weekly).
-- Download individual ZIPs and screenshots with a polite inter-request delay of 500 ms.
+- Download individual ZIPs with a polite inter-request delay of 500 ms.
 - Send a descriptive `User-Agent` header: `sdlpopmod/1.0 (SDLPoP mod manager; +https://github.com/YOUR_REPO)`.
 
 #### `scraper.c` — Key Functions
@@ -241,10 +243,6 @@ int scraper_parse_mods_xml(const char *xml, ModMetadata **out_mods, int *out_cou
 // Download a single mod ZIP; supports resuming (Content-Range)
 int scraper_download_mod(const char *mod_id, const char *dest_path,
                          scraper_progress_cb progress_cb, void *userdata);
-
-// Download all screenshots for a mod
-int scraper_download_screenshots(const char *mod_id, int n_screenshots,
-                                 const char *dest_dir);
 ```
 
 ---

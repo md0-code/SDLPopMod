@@ -7,6 +7,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(SDLPOPMOD_BUILD_TESTS "Build SDLPopMod unit tests" ON)
+option(SDLPOPMOD_BUILD_HOOK_PREVIEW "Build the SDLPoP hook preview shared library" ON)
 
 find_package(PkgConfig REQUIRED)
 find_package(CURL REQUIRED)
@@ -22,6 +23,8 @@ add_library(sdlpopmod_core
     src/downloader.c
     src/saves.c
 )
+
+set_target_properties(sdlpopmod_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(sdlpopmod_core
     PUBLIC
@@ -52,6 +55,25 @@ target_link_libraries(sdlpopmod PRIVATE
 )
 
 target_compile_definitions(sdlpopmod PRIVATE SDLPOPMOD_STANDALONE=1)
+
+if(SDLPOPMOD_BUILD_HOOK_PREVIEW)
+    add_library(sdlpopmod_hook_preview SHARED
+        src/sdlpopmod_hook.c
+        src/ui.c
+    )
+
+    target_link_libraries(sdlpopmod_hook_preview PRIVATE
+        sdlpopmod_core
+        PkgConfig::SDL2
+        PkgConfig::SDL2_IMAGE
+    )
+
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(sdlpopmod_hook_preview PRIVATE dl)
+    endif()
+
+    target_compile_definitions(sdlpopmod_hook_preview PRIVATE SDLPOPMOD_ENABLED=1)
+endif()
 
 if(SDLPOPMOD_BUILD_TESTS)
     enable_testing()

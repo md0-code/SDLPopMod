@@ -3,11 +3,11 @@
 
 typedef struct IniDoc IniDoc;
 
-IniDoc *ini_load(const char *path);
-IniDoc *ini_create(void);
-const char *ini_get(IniDoc *doc, const char *section, const char *key);
-void ini_set(IniDoc *doc, const char *section, const char *key, const char *value);
-int ini_save(IniDoc *doc, const char *path);
-void ini_free(IniDoc *doc);
+IniDoc *spm_ini_load(const char *path);
+IniDoc *spm_ini_create(void);
+const char *spm_ini_get(IniDoc *doc, const char *section, const char *key);
+void spm_ini_set(IniDoc *doc, const char *section, const char *key, const char *value);
+int spm_ini_save(IniDoc *doc, const char *path);
+void spm_ini_free(IniDoc *doc);
 
 #endif

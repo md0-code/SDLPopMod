@@ -70,27 +70,27 @@ static void test_archive_path_safety(void) {
 
 static void test_ini_roundtrip(void) {
     const char *path = "build/test_runtime/sample.ini";
-    IniDoc *doc = ini_create();
+    IniDoc *doc = spm_ini_create();
     IniDoc *loaded;
 
     ASSERT_TRUE(doc != NULL);
-    ini_set(doc, "levelset", "levelset_name", "mods/0000156/extracted");
-    ini_set(doc, "general", "savefile_location", "saves");
-    ASSERT_TRUE(ini_save(doc, path) == 0);
-    ini_free(doc);
+    spm_ini_set(doc, "levelset", "levelset_name", "mods/0000156/extracted");
+    spm_ini_set(doc, "general", "savefile_location", "saves");
+    ASSERT_TRUE(spm_ini_save(doc, path) == 0);
+    spm_ini_free(doc);
 
-    loaded = ini_load(path);
+    loaded = spm_ini_load(path);
     ASSERT_TRUE(loaded != NULL);
-    ASSERT_STREQ(ini_get(loaded, "levelset", "levelset_name"), "mods/0000156/extracted");
-    ASSERT_STREQ(ini_get(loaded, "general", "savefile_location"), "saves");
-    ini_set(loaded, "general", "savefile_location", NULL);
-    ASSERT_TRUE(ini_save(loaded, path) == 0);
-    ini_free(loaded);
+    ASSERT_STREQ(spm_ini_get(loaded, "levelset", "levelset_name"), "mods/0000156/extracted");
+    ASSERT_STREQ(spm_ini_get(loaded, "general", "savefile_location"), "saves");
+    spm_ini_set(loaded, "general", "savefile_location", NULL);
+    ASSERT_TRUE(spm_ini_save(loaded, path) == 0);
+    spm_ini_free(loaded);
 
-    loaded = ini_load(path);
+    loaded = spm_ini_load(path);
     ASSERT_TRUE(loaded != NULL);
-    ASSERT_TRUE(ini_get(loaded, "general", "savefile_location") == NULL);
-    ini_free(loaded);
+    ASSERT_TRUE(spm_ini_get(loaded, "general", "savefile_location") == NULL);
+    spm_ini_free(loaded);
 }
 
 static void test_database_upsert(void) {
@@ -146,15 +146,15 @@ static void test_saves_roundtrip(void) {
     char *active_save = util_path_join(game_dir, "PRINCE.SAV");
     char *mod_dir = util_path_join(data_dir, "saves/0000156");
     char *mod_save = util_path_join(mod_dir, "PRINCE.SAV");
-    IniDoc *doc = ini_create();
+    IniDoc *doc = spm_ini_create();
     size_t size = 0;
     char *read_back;
 
     ASSERT_TRUE(doc != NULL);
     ASSERT_TRUE(util_mkdir_p(game_dir) == 0);
-    ini_set(doc, "general", "savefile_location", ".");
-    ASSERT_TRUE(ini_save(doc, ini_path) == 0);
-    ini_free(doc);
+    spm_ini_set(doc, "general", "savefile_location", ".");
+    ASSERT_TRUE(spm_ini_save(doc, ini_path) == 0);
+    spm_ini_free(doc);
 
     ASSERT_TRUE(util_write_file(active_save, save_content, strlen(save_content)) == 0);
     ASSERT_TRUE(saves_init(data_dir, ini_path) == 0);

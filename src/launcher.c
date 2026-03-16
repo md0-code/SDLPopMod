@@ -202,14 +202,14 @@ cleanup:
 }
 
 static int configure_levelset(const char *ini_path, const char *levelset_path) {
-    IniDoc *doc = ini_load(ini_path);
+    IniDoc *doc = spm_ini_load(ini_path);
     int result = -1;
     if (!doc) {
         return -1;
     }
-    ini_set(doc, "levelset", "levelset_name", levelset_path ? levelset_path : "");
-    result = ini_save(doc, ini_path);
-    ini_free(doc);
+    spm_ini_set(doc, "levelset", "levelset_name", levelset_path ? levelset_path : "");
+    result = spm_ini_save(doc, ini_path);
+    spm_ini_free(doc);
     return result;
 }
 
