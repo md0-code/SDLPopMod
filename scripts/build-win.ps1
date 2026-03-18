@@ -271,19 +271,38 @@ function Build-IntegratedPrince {
 }
 
 function Get-PackageVersion {
-    $sdlpopCmakePath = Join-Path $PrinceDir 'src\CMakeLists.txt'
-    if (-not (Test-Path $sdlpopCmakePath)) {
-        throw "Could not find SDLPoP CMakeLists.txt under:`n  $PrinceDir"
+    $versionSources = @(
+        @{
+            Path = Join-Path $PrinceDir 'src\config.h'
+            Pattern = '^\s*#define\s+SDLPOP_VERSION\s+"([^"]+)"'
+        },
+        @{
+            Path = Join-Path $PrinceDir 'src\CMakeLists.txt'
+            Pattern = '^\s*set\s*\(\s*SDLPoP_VERSION\s+"([^"]+)"\s*\)'
+        }
+    )
+
+    $versionText = $null
+    foreach ($source in $versionSources) {
+        if (-not (Test-Path $source.Path)) {
+            continue
+        }
+
+        $match = Select-String -Path $source.Path -Pattern $source.Pattern | Select-Object -First 1
+        if ($match) {
+            $versionText = $match.Matches[0].Groups[1].Value
+            break
+        }
     }
 
-    $match = Select-String -Path $sdlpopCmakePath -Pattern 'set \([[:space:]]*SDLPoP_VERSION[[:space:]]*"([^"]+)"\)' | Select-Object -First 1
-    if (-not $match) {
-        throw "Could not determine SDLPoP version from:`n  $sdlpopCmakePath"
+    if (-not $versionText) {
+        $searchedPaths = ($versionSources | ForEach-Object { $_.Path }) -join "`n  "
+        throw "Could not determine SDLPoP version. Checked:`n  $searchedPaths"
     }
 
-    $sdlpopVersionDigits = ($match.Matches[0].Groups[1].Value -replace '[^0-9]', '')
+    $sdlpopVersionDigits = ($versionText -replace '[^0-9]', '')
     if (-not $sdlpopVersionDigits) {
-        throw "Could not normalize SDLPoP version from:`n  $sdlpopCmakePath"
+        throw "Could not normalize SDLPoP version from:`n  $versionText"
     }
 
     return ($sdlpopVersionDigits + '_' + $sdlpopmodPackageRevision)

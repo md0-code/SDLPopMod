@@ -1,5 +1,5 @@
 diff --git a/src/seg000.c b/src/seg000.c
-index 3701636..e6e0f53 100644
+index 3701636..e0e28e4 100644
 --- a/src/seg000.c
 +++ b/src/seg000.c
 @@ -19,6 +19,9 @@ The authors of this program may be contacted at https://forum.princed.org
@@ -24,18 +24,33 @@ index 3701636..e6e0f53 100644
  		draw_rect(&screen_rect, color_0_black);
  		show_quotes();
  		clear_screen_and_sounds();
-@@ -2476,13 +2484,14 @@ const char* get_writable_file_path(char* custom_path_buffer, size_t max_len, con
+@@ -2470,19 +2478,25 @@ void show_splash() {
+ const char* get_writable_file_path(char* custom_path_buffer, size_t max_len, const char* file_name) {
+ 	// If the SDLPOP_SAVE_PATH environment variable is set, put all saves into the directory it points to.
+ 	// Otherwise, save to the home directory
+-#if defined WIN32 || _WIN32 || WIN64 || _WIN64
+-	const char* save_path = getenv("SDLPOP_SAVE_PATH");
+-#else
  	char save_path[POP_MAX_PATH];
  	const char* custom_save_path = getenv("SDLPOP_SAVE_PATH");
++	#if defined WIN32 || _WIN32 || WIN64 || _WIN64
++	const char* home_path = getenv("USERPROFILE");
++	#else
  	const char* home_path = getenv("HOME");
++#endif
 +	save_path[0] = '\0';
  	if (custom_save_path != NULL && custom_save_path[0] != '\0')
 -		snprintf_check(save_path, max_len, "%s", custom_save_path);
 +		snprintf_check(save_path, sizeof(save_path), "%s", custom_save_path);
++	#if defined WIN32 || _WIN32 || WIN64 || _WIN64
  	else if (home_path != NULL && home_path[0] != '\0')
 -		snprintf_check(save_path, max_len, "%s/.%s", home_path, POP_DIR_NAME);
+-#endif
++		snprintf_check(save_path, sizeof(save_path), "%s/SDLPoP", home_path);
++	#else
++	else if (home_path != NULL && home_path[0] != '\0')
 +		snprintf_check(save_path, sizeof(save_path), "%s/.%s", home_path, POP_DIR_NAME);
- #endif
++	#endif
  
 -	if (save_path != NULL && save_path[0] != '\0') {
 +	if (save_path[0] != '\0') {
@@ -43,7 +58,7 @@ index 3701636..e6e0f53 100644
  		mkdir (save_path);
  #else
 diff --git a/src/seg009.c b/src/seg009.c
-index a6c496e..8ba52ca 100644
+index a6c496e..128c754 100644
 --- a/src/seg009.c
 +++ b/src/seg009.c
 @@ -34,6 +34,10 @@ The authors of this program may be contacted at https://forum.princed.org
@@ -57,7 +72,36 @@ index a6c496e..8ba52ca 100644
  // Most functions in this file are different from those in the original game.
  
  void sdlperror(const char* header) {
-@@ -2637,6 +2641,10 @@ void set_gr_mode(byte grmode) {
+@@ -184,7 +188,27 @@ int access_UTF8(const char* filename_UTF8, int mode) {
+ int stat_UTF8(const char *filename_UTF8, struct stat *_Stat) {
+ 	WCHAR* filename_UTF16 = WIN_UTF8ToString(filename_UTF8);
+ #ifdef _MSC_VER
+-	int result = _wstat(filename_UTF16, _Stat);
++	struct _stat64i32 wide_stat;
++	int result;
++	if (_Stat == NULL) {
++		SDL_free(filename_UTF16);
++		errno = EINVAL;
++		return -1;
++	}
++	result = _wstat(filename_UTF16, &wide_stat);
++	if (result == 0) {
++		_Stat->st_dev = wide_stat.st_dev;
++		_Stat->st_ino = wide_stat.st_ino;
++		_Stat->st_mode = wide_stat.st_mode;
++		_Stat->st_nlink = wide_stat.st_nlink;
++		_Stat->st_uid = wide_stat.st_uid;
++		_Stat->st_gid = wide_stat.st_gid;
++		_Stat->st_rdev = wide_stat.st_rdev;
++		_Stat->st_size = wide_stat.st_size;
++		_Stat->st_atime = wide_stat.st_atime;
++		_Stat->st_mtime = wide_stat.st_mtime;
++		_Stat->st_ctime = wide_stat.st_ctime;
++	}
+ #else
+ 	// There is a _wstat() function on Dev-C++ as well, but it expects the second argument to be a different type than stat().
+ 	int result = wstat(filename_UTF16, _Stat);
+@@ -2637,6 +2661,10 @@ void set_gr_mode(byte grmode) {
  	apply_aspect_ratio();
  	window_resized();
  

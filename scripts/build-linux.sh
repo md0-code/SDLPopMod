@@ -138,16 +138,28 @@ sdlpop_git_branch='master'
 sdlpopmod_build_shared='ON'
 sdlpopmod_package_revision='01'
 
+extract_version_from_file() {
+    local file_path="$1"
+    local pattern="$2"
+
+    [[ -f "$file_path" ]] || return 0
+
+    sed -nE "s/${pattern}/\\1/p" "$file_path" | head -n 1
+}
+
 get_package_version() {
-    local sdlpop_version_line sdlpop_version_digits
+    local version_text version_digits
 
-    sdlpop_version_line="$(sed -n 's/.*set ([[:space:]]*SDLPoP_VERSION[[:space:]]*"\([^"]*\)").*/\1/p' "$prince_dir/src/CMakeLists.txt" | head -n 1)"
-    [[ -n "$sdlpop_version_line" ]] || die "Could not determine SDLPoP version from $prince_dir/src/CMakeLists.txt"
+    version_text="$(extract_version_from_file "$prince_dir/src/config.h" '^[[:space:]]*#define[[:space:]]+SDLPOP_VERSION[[:space:]]+"([^"]+)"[[:space:]]*$')"
+    if [[ -z "$version_text" ]]; then
+        version_text="$(extract_version_from_file "$prince_dir/src/CMakeLists.txt" '^[[:space:]]*set[[:space:]]*\([[:space:]]*SDLPoP_VERSION[[:space:]]+"([^"]+)"[[:space:]]*\)[[:space:]]*$')"
+    fi
+    [[ -n "$version_text" ]] || die "Could not determine SDLPoP version from $prince_dir/src/config.h or $prince_dir/src/CMakeLists.txt"
 
-    sdlpop_version_digits="$(printf '%s' "$sdlpop_version_line" | tr -cd '0-9')"
-    [[ -n "$sdlpop_version_digits" ]] || die "Could not normalize SDLPoP version: $sdlpop_version_line"
+    version_digits="$(printf '%s' "$version_text" | tr -cd '0-9')"
+    [[ -n "$version_digits" ]] || die "Could not normalize SDLPoP version: $version_text"
 
-    printf '%s_%s\n' "$sdlpop_version_digits" "$sdlpopmod_package_revision"
+    printf '%s_%s\n' "$version_digits" "$sdlpopmod_package_revision"
 }
 
 if "$make_dist"; then
