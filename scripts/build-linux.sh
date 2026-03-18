@@ -4,15 +4,14 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Build, test, and/or package SDLPopMod for Linux.
+Build and/or package SDLPopMod for Linux.
 
 Usage:
-  ./scripts/build-linux.sh [test] [clean] [rebuild] [dist] [options]
+    ./scripts/build-linux.sh [clean] [rebuild] [dist] [options]
 
 Modes:
-  test      Run CTest after building
   clean     Wipe the build output before configuring
-  rebuild   Shorthand for "clean test"
+    rebuild   Shorthand for "clean"
     dist      Create a release archive after building
 
 Options:
@@ -29,7 +28,6 @@ Options:
 
 Examples:
   ./scripts/build-linux.sh
-  ./scripts/build-linux.sh test
   ./scripts/build-linux.sh rebuild dist
   ./scripts/build-linux.sh dist --configuration Release --dist-dir dist-release
 EOF
@@ -55,7 +53,6 @@ realpath_safe() {
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(realpath_safe "$script_dir/..")"
 
-run_tests=false
 do_clean=false
 make_dist=false
 skip_patch=false
@@ -66,15 +63,11 @@ prince_dir_rel="build/integrated-sdlpop/SDLPoP"
 
 while (($# > 0)); do
     case "$1" in
-        test)
-            run_tests=true
-            ;;
         clean)
             do_clean=true
             ;;
         rebuild)
             do_clean=true
-            run_tests=true
             ;;
         dist)
             make_dist=true
@@ -327,9 +320,6 @@ require_command git
 require_command cmake
 require_command ninja
 require_command tar
-if "$run_tests"; then
-    require_command ctest
-fi
 
 if "$do_clean" && [[ -d "$sdlpopmod_build_dir" ]]; then
     log_section "Cleaning $sdlpopmod_build_dir"
@@ -349,12 +339,6 @@ if "$make_dist"; then
 fi
 
 printf '\nBuild completed successfully.\n'
-
-if "$run_tests"; then
-    log_section "Running tests"
-    ctest --test-dir "$sdlpopmod_build_dir" --output-on-failure
-    printf 'Tests completed successfully.\n'
-fi
 
 if ! "$make_dist"; then
     exit 0

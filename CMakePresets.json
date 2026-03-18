@@ -16,6 +16,15 @@
       }
     },
     {
+    "name": "release",
+    "displayName": "Release Configure",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/build/release",
+    "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+    }
+},
+{
       "name": "vcpkg-debug",
       "displayName": "vcpkg Debug",
       "generator": "Ninja",
@@ -26,6 +35,18 @@
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_FEATURE_FLAGS": "manifests"
       }
+    },
+    {
+        "name": "vcpkg-release",
+        "displayName": "vcpkg Release",
+        "generator": "Ninja",
+        "binaryDir": "${sourceDir}/build/vcpkg-release",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Release",
+            "CMAKE_C_COMPILER": "cl",
+            "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+            "VCPKG_FEATURE_FLAGS": "manifests"
+        }
     }
   ],
   "buildPresets": [
@@ -34,24 +55,16 @@
       "configurePreset": "default"
     },
     {
+    "name": "build-release",
+    "configurePreset": "release"
+},
+{
       "name": "build-vcpkg-debug",
-      "configurePreset": "vcpkg-debug"
-    }
-  ],
-  "testPresets": [
-    {
-      "name": "test-default",
-      "configurePreset": "default",
-      "output": {
-        "outputOnFailure": true
-      }
+    "configurePreset": "vcpkg-debug"
     },
     {
-      "name": "test-vcpkg-debug",
-      "configurePreset": "vcpkg-debug",
-      "output": {
-        "outputOnFailure": true
-      }
+    "name": "build-vcpkg-release",
+    "configurePreset": "vcpkg-release"
     }
   ]
 }

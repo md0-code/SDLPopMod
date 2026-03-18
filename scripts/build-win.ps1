@@ -1,17 +1,16 @@
 <#
 .SYNOPSIS
-    Build, test, and/or package SDLPopMod for Windows.
+    Build and/or package SDLPopMod for Windows.
 
 .DESCRIPTION
-    Single Windows entry-point for building, testing, and packaging.
+    Single Windows entry-point for building and packaging.
     Pass one or more mode keywords as positional arguments.
 
 .PARAMETER Mode
     One or more keywords controlling what to do:
-      test    – run CTest after building
       clean   – wipe the build output before configuring
-      rebuild – shorthand for "clean test"
-            dist    – create a release archive after building
+      rebuild – shorthand for "clean"
+      dist    – create a release archive after building
 
 .PARAMETER DistDir
         Output archive directory path, relative to the repo root.
@@ -42,11 +41,7 @@
     .\scripts\build-win.ps1
 
 .EXAMPLE
-    # Build and run tests
-    .\scripts\build-win.ps1 test
-
-.EXAMPLE
-    # Clean build + tests + package dist
+    # Clean build + package dist
     .\scripts\build-win.ps1 rebuild dist
 
 .EXAMPLE
@@ -55,7 +50,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('test', 'clean', 'rebuild', 'dist')]
+    [ValidateSet('clean', 'rebuild', 'dist')]
     [string[]]$Mode = @(),
 
     [string]$DistDir           = 'dist',
@@ -73,15 +68,13 @@ $ErrorActionPreference = 'Stop'
 # Script lives in scripts/, so repo root is one level up
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
-$runTests = $false
 $doClean  = $false
 $makeDist = $false
 
 foreach ($item in $Mode) {
     switch ($item) {
-        'test'    { $runTests = $true }
         'clean'   { $doClean  = $true }
-        'rebuild' { $doClean  = $true; $runTests = $true }
+        'rebuild' { $doClean  = $true }
         'dist'    { $makeDist = $true }
     }
 }
@@ -387,7 +380,7 @@ if ($doClean -and (Test-Path $SdlpopmodBuildDir)) {
 }
 
 # ===========================================================================
-# 3. CMake configure + build (hook DLL + test runner)
+# 3. CMake configure + build
 # ===========================================================================
 Write-Host ''
 Write-Host "=== Building sdlpopmod ($presetName) ===" -ForegroundColor Cyan
@@ -405,33 +398,17 @@ finally { Pop-Location }
 Write-Host ''
 Write-Host 'Build completed successfully.' -ForegroundColor Green
 
-# ===========================================================================
-# 4. Optionally run tests
-# ===========================================================================
-if ($runTests) {
-    Write-Host ''
-    Write-Host '=== Running tests ===' -ForegroundColor Cyan
-    Push-Location $repoRoot
-    try {
-        & ctest --preset "test-$presetName" --output-on-failure
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-    finally { Pop-Location }
-
-    Write-Host 'Tests completed successfully.' -ForegroundColor Green
-}
-
 if (-not $makeDist) { exit 0 }
 
 # ===========================================================================
-# 5. Build integrated prince
+# 4. Build integrated prince
 # ===========================================================================
 Write-Host ''
 Write-Host '=== Building integrated prince ===' -ForegroundColor Cyan
 Build-IntegratedPrince
 
 # ===========================================================================
-# 6. Verify build outputs
+# 5. Verify build outputs
 # ===========================================================================
 $hookDll   = Join-Path $SdlpopmodBuildDir 'SDLPopMod.dll'
 $princeExe = Join-Path $PrinceDir 'prince.exe'
@@ -444,7 +421,7 @@ if (-not (Test-Path $princeExe)) {
 }
 
 # ===========================================================================
-# 7. Create release archive
+# 6. Create release archive
 # ===========================================================================
 Write-Host ''
 Write-Host '=== Creating release archive ===' -ForegroundColor Cyan

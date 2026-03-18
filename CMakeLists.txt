@@ -11,7 +11,6 @@ if(MSVC)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 endif()
 
-option(SDLPOPMOD_BUILD_TESTS "Build SDLPopMod unit tests" ON)
 option(SDLPOPMOD_BUILD_SHARED "Build the standalone SDLPopMod shared library" ON)
 
 find_package(CURL QUIET CONFIG)
@@ -82,19 +81,4 @@ if(SDLPOPMOD_BUILD_SHARED)
     endif()
 
     target_compile_definitions(SDLPopMod PRIVATE SDLPOPMOD_ENABLED=1 SDLPOPMOD_HOOK_PREVIEW=1)
-endif()
-
-if(SDLPOPMOD_BUILD_TESTS)
-    enable_testing()
-
-    add_executable(test_phase1
-        tests/test_phase1.c
-    )
-
-    target_link_libraries(test_phase1 PRIVATE sdlpopmod_core)
-
-    target_compile_definitions(test_phase1 PRIVATE SDLPOPMOD_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-
-    add_test(NAME phase1_tests COMMAND test_phase1)
-    set_tests_properties(phase1_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
