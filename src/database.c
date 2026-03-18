@@ -755,7 +755,10 @@ static char *build_authors_string(const JLevel *lv) {
         const char *t; char *nb;
         if (!n || !*n) continue;
         /* skip pure-whitespace or pure-"?" names */
-        t = n; while (*t == '?' || (unsigned char)*t <= ' ') t++;
+        t = n;
+        while (*t != '\0' && (*t == '?' || (unsigned char)*t <= ' ')) {
+            ++t;
+        }
         if (*t == '\0') continue;
         nlen = strlen(n);
         if (!first) {
@@ -937,6 +940,25 @@ void db_free_browse_entries(DbModBrowseEntry *entries, int count) {
         free(entries[i].last_played_at);
     }
     free(entries);
+}
+
+int db_get_download_state(const char *mod_id, int *out_is_downloaded) {
+    JLevel *lv;
+
+    if (!g_open || !mod_id || !out_is_downloaded) {
+        return -1;
+    }
+
+    lock_acquire();
+    lv = find_level(mod_id);
+    if (!lv) {
+        lock_release();
+        return -1;
+    }
+
+    *out_is_downloaded = lv->is_downloaded;
+    lock_release();
+    return 0;
 }
 
 int db_mark_downloaded(const char *mod_id, int is_downloaded,

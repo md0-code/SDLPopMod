@@ -46,6 +46,7 @@ int db_get_mod(const char *mod_id, ModMetadata *out_mod);
 int db_get_mod_count(void);
 int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *out_count);
 void db_free_browse_entries(DbModBrowseEntry *entries, int count);
+int db_get_download_state(const char *mod_id, int *out_is_downloaded);
 int db_mark_downloaded(const char *mod_id, int is_downloaded, const char *downloaded_at, const char *extracted_path);
 int db_record_mod_played(const char *mod_id, const char *played_at);
 

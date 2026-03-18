@@ -1,5 +1,3 @@
-diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index ee8da73..4af1126 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -1,9 +1,18 @@
@@ -9,12 +7,13 @@ index ee8da73..4af1126 100644
 +project(SDLPoP C)
  
 -set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -std=c99")
+-
+-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=implicit-function-declaration")
 +set(CMAKE_C_STANDARD 11)
 +set(CMAKE_C_STANDARD_REQUIRED ON)
 +set(CMAKE_C_EXTENSIONS OFF)
 +set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
- 
--set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=implicit-function-declaration")
++
 +if (MSVC)
 +    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 +    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /W3")
@@ -25,7 +24,7 @@ index ee8da73..4af1126 100644
  
  # have CMake output binaries to the directory that contains the source files
  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${SDLPoP_SOURCE_DIR}/..")
-@@ -18,39 +27,86 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${SDLPoP_SOURCE_DIR}/..")
+@@ -18,39 +27,98 @@
  
  #set(SDL2 "/usr/local/Cellar/sdl2/2.0.5")
  
@@ -51,6 +50,18 @@ index ee8da73..4af1126 100644
 +    set(SDL2_IMAGE_TARGET SDL2_image::SDL2_image-static)
 +endif()
 +
++if ((NOT SDL2_TARGET) OR (NOT SDL2_IMAGE_TARGET))
++    include(FindPkgConfig)
++endif()
++if (NOT SDL2_TARGET)
++    pkg_check_modules(SDL2_PKG REQUIRED IMPORTED_TARGET sdl2)
++    set(SDL2_TARGET PkgConfig::SDL2_PKG)
++endif()
++if (NOT SDL2_IMAGE_TARGET)
++    pkg_check_modules(SDL2_IMAGE_PKG REQUIRED IMPORTED_TARGET SDL2_image)
++    set(SDL2_IMAGE_TARGET PkgConfig::SDL2_IMAGE_PKG)
++endif()
++
 +if (NOT(WIN32) AND (DEFINED SDL2) AND NOT SDL2_TARGET)
      include_directories(${SDL2}/include/SDL2)
      link_directories(${SDL2}/lib)
@@ -61,6 +72,23 @@ index ee8da73..4af1126 100644
 -        # Don't let Visual Studio run CMake
 -        message(SEND_ERROR "To build using MSVC on Windows, you can use NMake or run build.bat.")
 -        return()
+-    endif()
+-
+-    # Use the -mwindows compiler flag when compiling with MinGW to hide the console window
+-    # Only do this when not in debug mode
+-    if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
+-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mwindows")
+-    endif (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
+-
+-    # If the location of SDL2 is not specified, we will try to guess it.
+-    if (NOT(DEFINED SDL2))
+-        cmake_policy(SET CMP0015 NEW) # suppress warning about relative paths
+-        set(SDL2 "../../SDL2-2.0.8")
+-    endif()
+-
+-    # Automatically detect whether we need the x86 or x64 version of the SDL2 library.
+-    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+-        set(SDL2_ARCH "x86_64-w64-mingw32")
 +    if (NOT MSVC)
 +        if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
 +            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mwindows")
@@ -88,35 +116,22 @@ index ee8da73..4af1126 100644
 +        if (NOT SDL2_IMAGE_TARGET)
 +            set(SDL2_IMAGE_TARGET SDL2_image)
 +        endif()
-     endif()
++    endif()
 +endif()
- 
--    # Use the -mwindows compiler flag when compiling with MinGW to hide the console window
--    # Only do this when not in debug mode
--    if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
--        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mwindows")
--    endif (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
--
--    # If the location of SDL2 is not specified, we will try to guess it.
--    if (NOT(DEFINED SDL2))
--        cmake_policy(SET CMP0015 NEW) # suppress warning about relative paths
--        set(SDL2 "../../SDL2-2.0.8")
++
 +set(SDLPOPMOD_SOURCE_DIR "" CACHE PATH "Path to the SDLPopMod src directory")
 +if (NOT SDLPOPMOD_SOURCE_DIR)
 +    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../SDLPopMod/src/sdlpopmod_hook.c")
 +        set(SDLPOPMOD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../SDLPopMod/src")
 +    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../sdlpopmod/src/sdlpopmod_hook.c")
 +        set(SDLPOPMOD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../sdlpopmod/src")
-     endif()
++    endif()
 +endif()
 +
 +if (EXISTS "${SDLPOPMOD_SOURCE_DIR}/sdlpopmod_hook.c")
 +    set(SDLPOPMOD_LINK_LIBS "")
 +    include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${SDLPOPMOD_SOURCE_DIR})
- 
--    # Automatically detect whether we need the x86 or x64 version of the SDL2 library.
--    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
--        set(SDL2_ARCH "x86_64-w64-mingw32")
++
 +    find_package(CURL QUIET CONFIG)
 +    if (TARGET CURL::libcurl)
 +        list(APPEND SDLPOPMOD_LINK_LIBS CURL::libcurl)
@@ -133,7 +148,7 @@ index ee8da73..4af1126 100644
  endif()
  
  set(SOURCE_FILES
-@@ -82,6 +138,18 @@ set(SOURCE_FILES
+@@ -82,6 +150,18 @@
          icon.rc
          )
  
@@ -152,9 +167,14 @@ index ee8da73..4af1126 100644
  if (NOT(APPLE AND CREATE_BUNDLE))
      add_executable(prince ${SOURCE_FILES})
  else()
-@@ -116,9 +184,17 @@ else()
+@@ -115,26 +195,50 @@
+             ${CMAKE_SOURCE_DIR}/../SDLPoP.ini ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/prince.app/Contents/MacOS/SDLPoP.ini)
  endif()
  
++if(NOT WIN32)
++    target_compile_definitions(prince PRIVATE _POSIX_C_SOURCE=200809L)
++endif()
++
  if(WIN32)
 -    target_link_libraries(prince mingw32 SDL2main SDL2 SDL2_image)
 +    if (MSVC)
@@ -164,17 +184,43 @@ index ee8da73..4af1126 100644
 +    endif()
  elseif(APPLE)
 -    target_link_libraries(prince SDL2main SDL2 SDL2_image m)
+-elseif(PSP) # Linux, *BSD, etc.
+-	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
+-	include(FindPkgConfig)
+-	pkg_search_module(SDL2 REQUIRED sdl2)
+-	pkg_search_module(SDL2IMAGE REQUIRED SDL2_image)
+-	target_include_directories(prince PRIVATE ${SDL2_INCLUDE_DIRS})
+-	target_link_libraries(prince PRIVATE
+-	${SDL2_LIBRARIES} ${SDL2IMAGE_LIBRARIES}
+-	)
+-	create_pbp_file(
+-		TARGET prince
+-		ICON_PATH ${CMAKE_SOURCE_DIR}/iconPSP.png
+-		BACKGROUND_PATH NULL
+-		PREVIEW_PATH NULL
+-		TITLE prince
+-	)
 +    if (SDL2_TARGET AND SDL2_IMAGE_TARGET)
 +        target_link_libraries(prince PRIVATE ${SDL2_MAIN_TARGET} ${SDL2_TARGET} ${SDL2_IMAGE_TARGET} m)
 +    else()
 +        target_link_libraries(prince PRIVATE SDL2main SDL2 SDL2_image m)
 +    endif()
- elseif(PSP) # Linux, *BSD, etc.
- 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
- 	include(FindPkgConfig)
-@@ -136,5 +212,17 @@ elseif(PSP) # Linux, *BSD, etc.
- 		TITLE prince
- 	)
++elseif(PSP)
++    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
++    include(FindPkgConfig)
++    pkg_search_module(SDL2 REQUIRED sdl2)
++    pkg_search_module(SDL2IMAGE REQUIRED SDL2_image)
++    target_include_directories(prince PRIVATE ${SDL2_INCLUDE_DIRS})
++    target_link_libraries(prince PRIVATE
++        ${SDL2_LIBRARIES} ${SDL2IMAGE_LIBRARIES}
++    )
++    create_pbp_file(
++        TARGET prince
++        ICON_PATH ${CMAKE_SOURCE_DIR}/iconPSP.png
++        BACKGROUND_PATH NULL
++        PREVIEW_PATH NULL
++        TITLE prince
++    )
  else()
 -    	target_link_libraries(prince SDL2 SDL2_image m)
 +    if (SDL2_TARGET AND SDL2_IMAGE_TARGET)

@@ -201,11 +201,7 @@ static int catalog_is_fresh(void) {
             memset(&t, 0, sizeof(t));
             t.tm_year = Y - 1900; t.tm_mon = M - 1; t.tm_mday = D;
             t.tm_hour = h; t.tm_min = m; t.tm_sec = s; t.tm_isdst = -1;
-#ifdef _WIN32
-            ts = _mkgmtime(&t);
-#else
-            ts = timegm(&t);
-#endif
+            ts = util_timegm_utc(&t);
             now = time(NULL);
             fresh = (ts != (time_t)-1 && now != (time_t)-1 &&
                      difftime(now, ts) < (double)SDLPOPMOD_DEFAULT_CACHE_MAX_AGE_SECONDS);
@@ -272,6 +268,8 @@ static int download_mod(const char *mod_id, const char *data_dir)
     char *archive_path = util_path_join(mod_dir, "archive.zip");
     char *extract_dir  = util_path_join(mod_dir, "extracted");
     char *downloaded_at = NULL;
+    int   is_downloaded = 0;
+    int   have_archive = 0;
     int   rc = -1;
 
     if (!mods_dir || !mod_dir || !archive_path || !extract_dir ||
@@ -279,12 +277,18 @@ static int download_mod(const char *mod_id, const char *data_dir)
         goto cleanup;
     }
 
+    if (db_get_download_state(mod_id, &is_downloaded) == 0 && is_downloaded == 2) {
+        rc = 0;
+        goto cleanup;
+    }
+
+    have_archive = util_file_exists(archive_path);
+
     /* If the archive and extracted directory are both present from a prior run,
      * skip re-downloading and re-extracting — just re-mark the mod as
-     * downloaded.  This handles the case where the database file (levels.json)
-     * was lost or not yet persisted (e.g. after a clean dist build) while the
-     * actual mod files are still intact on disk. */
-    if (util_file_exists(archive_path) && util_file_exists(extract_dir)) {
+     * downloaded. This recovery path only runs for mods whose persisted state
+     * still says they are not downloaded. */
+    if (have_archive && util_file_exists(extract_dir)) {
         downloaded_at = util_iso8601_now();
         if (downloaded_at && db_mark_downloaded(mod_id, 2, downloaded_at, extract_dir) == 0) {
             rc = 0;
@@ -292,8 +296,13 @@ static int download_mod(const char *mod_id, const char *data_dir)
         goto cleanup;
     }
 
-    if (scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL) != 0 ||
-        downloader_extract(archive_path, extract_dir) != 0) {
+    /* Reuse an existing archive when present. Only hit the network if the
+     * archive itself is missing. */
+    if (!have_archive && scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL) != 0) {
+        goto cleanup;
+    }
+
+    if (downloader_extract(archive_path, extract_dir) != 0) {
         goto cleanup;
     }
 

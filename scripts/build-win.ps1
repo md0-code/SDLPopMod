@@ -11,10 +11,10 @@
       test    – run CTest after building
       clean   – wipe the build output before configuring
       rebuild – shorthand for "clean test"
-      dist    – assemble the self-contained dist/ folder after building
+            dist    – create a release archive after building
 
 .PARAMETER DistDir
-    Output distribution directory path, relative to the repo root.
+        Output archive directory path, relative to the repo root.
     Default: dist
 
 .PARAMETER SdlpopmodBuildDir
@@ -95,6 +95,7 @@ $presetName = if ($Configuration -eq 'Release') { 'vcpkg-release' } else { 'vcpk
 $patchDir = Join-Path $repoRoot 'sdlpop_patch'
 $sdlpopGitUrl = 'https://github.com/NagyD/SDLPoP.git'
 $sdlpopGitBranch = 'master'
+$sdlpopmodPackageRevision = '01'
 
 # ---------------------------------------------------------------------------
 # Helper: activate the VS developer environment in the current process.
@@ -269,6 +270,87 @@ function Build-IntegratedPrince {
     }
 }
 
+function Get-PackageVersion {
+    $sdlpopCmakePath = Join-Path $PrinceDir 'src\CMakeLists.txt'
+    if (-not (Test-Path $sdlpopCmakePath)) {
+        throw "Could not find SDLPoP CMakeLists.txt under:`n  $PrinceDir"
+    }
+
+    $match = Select-String -Path $sdlpopCmakePath -Pattern 'set \([[:space:]]*SDLPoP_VERSION[[:space:]]*"([^"]+)"\)' | Select-Object -First 1
+    if (-not $match) {
+        throw "Could not determine SDLPoP version from:`n  $sdlpopCmakePath"
+    }
+
+    $sdlpopVersionDigits = ($match.Matches[0].Groups[1].Value -replace '[^0-9]', '')
+    if (-not $sdlpopVersionDigits) {
+        throw "Could not normalize SDLPoP version from:`n  $sdlpopCmakePath"
+    }
+
+    return ($sdlpopVersionDigits + '_' + $sdlpopmodPackageRevision)
+}
+
+function New-DistArchive {
+    $packageVersion = Get-PackageVersion
+    $archiveBase = "SDLPopMod-v$packageVersion-win"
+    $archivePath = Join-Path $DistDir ($archiveBase + '.zip')
+    $stagingRoot = Join-Path $repoRoot (Join-Path 'build' ('package-' + [guid]::NewGuid().ToString('N')))
+    $packageRoot = Join-Path $stagingRoot $archiveBase
+    $dataDir = Join-Path $PrinceDir 'data'
+    $iniFile = Join-Path $PrinceDir 'SDLPoP.ini'
+
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+    if (Test-Path $archivePath) {
+        Remove-Item -Force $archivePath
+    }
+
+    try {
+        New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
+
+        Write-Host 'Copying SDLPopMod.dll ...'
+        Copy-Item $hookDll -Destination $packageRoot
+
+        Write-Host 'Copying runtime DLLs (from sdlpopmod build) ...'
+        Get-ChildItem (Join-Path $SdlpopmodBuildDir '*.dll') |
+            Where-Object { $_.Name -notlike 'SDLPopMod*' -and $_.Name -notlike 'sqlite3*' } |
+            Copy-Item -Destination $packageRoot
+
+        Write-Host 'Copying prince.exe ...'
+        Copy-Item $princeExe -Destination $packageRoot
+
+        Write-Host 'Copying runtime DLLs (from prince dir) ...'
+        Get-ChildItem (Join-Path $PrinceDir '*.dll') |
+            Where-Object { $_.Name -notlike 'sqlite3*' } |
+            Copy-Item -Destination $packageRoot -Force
+
+        if (Test-Path $dataDir) {
+            Write-Host 'Copying data/ ...'
+            Copy-Item -Recurse $dataDir -Destination $packageRoot -Force
+        } else {
+            Write-Warning "data/ not found at $dataDir — game will not run without game assets."
+        }
+
+        if (Test-Path $iniFile) {
+            Write-Host 'Copying SDLPoP.ini ...'
+            Copy-Item $iniFile -Destination $packageRoot
+        } else {
+            Write-Warning "SDLPoP.ini not found at $PrinceDir"
+        }
+
+        New-Item -ItemType Directory -Force -Path (Join-Path $packageRoot 'replays') | Out-Null
+
+        Write-Host "Creating archive $archivePath ..."
+        Compress-Archive -Path $packageRoot -DestinationPath $archivePath -CompressionLevel Optimal
+    }
+    finally {
+        if (Test-Path $stagingRoot) {
+            Remove-Item -Recurse -Force $stagingRoot
+        }
+    }
+
+    Write-Host ''
+    Write-Host "Release archive ready: $archivePath" -ForegroundColor Green
+}
+
 # ===========================================================================
 # 1. Environment setup
 # ===========================================================================
@@ -343,73 +425,14 @@ if (-not (Test-Path $princeExe)) {
 }
 
 # ===========================================================================
-# 7. Prepare dist directory
+# 7. Create release archive
 # ===========================================================================
 Write-Host ''
-Write-Host '=== Assembling dist ===' -ForegroundColor Cyan
+Write-Host '=== Creating release archive ===' -ForegroundColor Cyan
 
 if ($doClean -and (Test-Path $DistDir)) {
-    Write-Host "Cleaning existing dist: $DistDir"
+    Write-Host "Cleaning existing archive output directory: $DistDir"
     Remove-Item -Recurse -Force $DistDir
 }
-New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-# ===========================================================================
-# 8. Copy hook DLL + runtime DLLs
-# ===========================================================================
-Write-Host 'Copying SDLPopMod.dll ...'
-Copy-Item $hookDll -Destination $DistDir
-
-Write-Host 'Copying runtime DLLs (from sdlpopmod build) ...'
-Get-ChildItem (Join-Path $SdlpopmodBuildDir '*.dll') |
-    Where-Object { $_.Name -notlike 'SDLPopMod*' -and $_.Name -notlike 'sqlite3*' } |
-    Copy-Item -Destination $DistDir
-
-# ===========================================================================
-# 9. Copy game executable + its DLLs
-# ===========================================================================
-Write-Host 'Copying prince.exe ...'
-Copy-Item $princeExe -Destination $DistDir
-
-Write-Host 'Copying runtime DLLs (from prince dir) ...'
-Get-ChildItem (Join-Path $PrinceDir '*.dll') |
-    Where-Object { $_.Name -notlike 'sqlite3*' } |
-    Copy-Item -Destination $DistDir -Force
-
-# ===========================================================================
-# 10. Copy game assets
-# ===========================================================================
-$dataDir = Join-Path $PrinceDir 'data'
-if (Test-Path $dataDir) {
-    Write-Host 'Copying data/ ...'
-    Copy-Item -Recurse $dataDir -Destination $DistDir -Force
-} else {
-    Write-Warning "data/ not found at $dataDir — game will not run without game assets."
-}
-
-$iniFile = Join-Path $PrinceDir 'SDLPoP.ini'
-if (Test-Path $iniFile) {
-    Write-Host 'Copying SDLPoP.ini ...'
-    Copy-Item $iniFile -Destination $DistDir
-} else {
-    Write-Warning "SDLPoP.ini not found at $PrinceDir"
-}
-
-# ===========================================================================
-# 11. Create required empty runtime directories
-# ===========================================================================
-New-Item -ItemType Directory -Force -Path (Join-Path $DistDir 'levels')  | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $DistDir 'replays') | Out-Null
-
-# ===========================================================================
-# 12. Summary
-# ===========================================================================
-Write-Host ''
-Write-Host "Distribution ready: $DistDir" -ForegroundColor Green
-Write-Host ''
-Write-Host 'Contents:'
-Get-ChildItem $DistDir | Sort-Object @{e={$_.PSIsContainer}; desc=$true}, Name |
-    ForEach-Object {
-        $label = if ($_.PSIsContainer) { "[dir]  $($_.Name)" } else { "       $($_.Name)" }
-        Write-Host "  $label"
-    }
+New-DistArchive

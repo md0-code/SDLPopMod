@@ -304,6 +304,47 @@ char *util_iso8601_now(void) {
     return util_strdup(buffer);
 }
 
+time_t util_timegm_utc(const struct tm *utc_tm) {
+    int year;
+    int month;
+    int day;
+    long long adjusted_year;
+    int era;
+    unsigned int year_of_era;
+    unsigned int day_of_year;
+    unsigned int day_of_era;
+    long long days_since_epoch;
+    long long seconds_since_epoch;
+
+    if (!utc_tm) {
+        return (time_t)-1;
+    }
+
+    year = utc_tm->tm_year + 1900;
+    month = utc_tm->tm_mon + 1;
+    day = utc_tm->tm_mday;
+
+    if (month < 1 || month > 12 || day < 1 || day > 31 ||
+        utc_tm->tm_hour < 0 || utc_tm->tm_hour > 23 ||
+        utc_tm->tm_min < 0 || utc_tm->tm_min > 59 ||
+        utc_tm->tm_sec < 0 || utc_tm->tm_sec > 60) {
+        return (time_t)-1;
+    }
+
+    adjusted_year = year - (month <= 2 ? 1 : 0);
+    era = (adjusted_year >= 0 ? adjusted_year : adjusted_year - 399) / 400;
+    year_of_era = (unsigned int)(adjusted_year - era * 400);
+    day_of_year = (unsigned int)((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1);
+    day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    days_since_epoch = (long long)era * 146097 + (long long)day_of_era - 719468;
+    seconds_since_epoch = days_since_epoch * 86400LL +
+        (long long)utc_tm->tm_hour * 3600LL +
+        (long long)utc_tm->tm_min * 60LL +
+        (long long)utc_tm->tm_sec;
+
+    return (time_t)seconds_since_epoch;
+}
+
 char *util_exe_dir(void) {
 #ifdef _WIN32
     char buf[MAX_PATH];

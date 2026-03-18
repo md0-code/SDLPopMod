@@ -2,6 +2,7 @@
 #define SDLPOPMOD_UTIL_H
 
 #include <stddef.h>
+#include <time.h>
 
 char *util_strdup(const char *value);
 char *util_strndup(const char *value, size_t n);
@@ -16,6 +17,7 @@ char *util_read_file(const char *path, size_t *size_out);
 int util_write_file(const char *path, const char *data, size_t size);
 char *util_trim(char *value);
 char *util_iso8601_now(void);
+time_t util_timegm_utc(const struct tm *utc_tm);
 char *util_exe_dir(void);
 char *util_resolve_data_dir(const char *override_dir);
 int util_copy_file(const char *src, const char *dst);
