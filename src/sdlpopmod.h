@@ -29,7 +29,6 @@ typedef struct {
     int altered_graphics;
     int altered_audio;
     int levels_changed;
-    int n_screenshots;
     double enjoyment_score;
     double difficulty_score;
     char *s_executable_sdlpop;

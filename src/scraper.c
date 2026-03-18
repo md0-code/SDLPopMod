@@ -10,12 +10,14 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define SDLPOPMOD_USER_AGENT "sdlpopmod/1.0 (SDLPoP mod manager)"
 #define SDLPOPMOD_MODS_XML_URL "https://www.popot.org/xml/mods.xml"
 #define SDLPOPMOD_MOD_URL_FMT "https://www.popot.org/custom_levels/software/%s.zip"
-#define SDLPOPMOD_SCREENSHOT_URL_FMT "https://www.popot.org/custom_levels/screenshots/%s_%d.png"
 
 typedef struct {
     char *data;
@@ -83,57 +85,47 @@ static CURL *scraper_init_curl(const char *url) {
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
     return curl;
 }
 
-static int scraper_cache_is_fresh(const char *cache_path) {
-    struct stat st;
-    time_t now;
-
-    if (stat(cache_path, &st) != 0) {
-        return 0;
-    }
-
-    now = time(NULL);
-    if (now == (time_t)-1) {
-        return 0;
-    }
-
-    return (long long)(now - st.st_mtime) < SDLPOPMOD_DEFAULT_CACHE_MAX_AGE_SECONDS;
+static void scraper_sleep_millis(unsigned int millis) {
+#ifdef _WIN32
+    Sleep(millis);
+#else
+    struct timespec delay;
+    delay.tv_sec = (time_t)(millis / 1000u);
+    delay.tv_nsec = (long)((millis % 1000u) * 1000000u);
+    nanosleep(&delay, NULL);
+#endif
 }
 
-char *scraper_fetch_mods_xml(const char *cache_path) {
+char *scraper_download_mods_xml(void) {
     CURL *curl;
     MemoryBuffer buffer;
-    char *cached = NULL;
 
     memset(&buffer, 0, sizeof(buffer));
 
-    if (cache_path && scraper_cache_is_fresh(cache_path)) {
-        return util_read_file(cache_path, NULL);
-    }
-
     curl = scraper_init_curl(SDLPOPMOD_MODS_XML_URL);
-    if (curl) {
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, memory_write_cb);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
-        if (curl_easy_perform(curl) == CURLE_OK) {
-            long response = 0;
-            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
-            if (response >= 200 && response < 300 && buffer.data) {
-                if (cache_path) {
-                    util_write_file(cache_path, buffer.data, buffer.size);
-                }
-                curl_easy_cleanup(curl);
-                return buffer.data;
-            }
-        }
-        curl_easy_cleanup(curl);
-    }
+    if (!curl) return NULL;
 
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, memory_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+
+    if (curl_easy_perform(curl) == CURLE_OK) {
+        long response = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+        if (response >= 200 && response < 300 && buffer.data) {
+            curl_easy_cleanup(curl);
+            return buffer.data;
+        }
+    }
+    curl_easy_cleanup(curl);
     free(buffer.data);
-    cached = cache_path ? util_read_file(cache_path, NULL) : NULL;
-    return cached;
+    return NULL;
 }
 
 typedef struct {
@@ -365,8 +357,6 @@ static int set_mod_field(ModMetadata *mod, PendingAuthor **authors, int *authors
         mod->altered_audio = atoi(decoded);
     } else if (strcmp(name, "i_levels_changed") == 0) {
         mod->levels_changed = atoi(decoded);
-    } else if (strcmp(name, "i_screenshots") == 0) {
-        mod->n_screenshots = atoi(decoded);
     } else if (strcmp(name, "f_enjoyment") == 0) {
         mod->enjoyment_score = atof(decoded);
     } else if (strcmp(name, "f_difficulty") == 0) {
@@ -682,6 +672,10 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
         if (response >= 200 && response < 300) {
             fclose(fp);
             fp = NULL;
+#ifdef _WIN32
+            /* On Windows, rename() fails if the destination already exists. */
+            DeleteFileA(dest_path);
+#endif
             if (rename(part_path, dest_path) == 0) {
                 result = 0;
             }
@@ -692,6 +686,14 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
         fclose(fp);
     }
     curl_easy_cleanup(curl);
+
+    /* Always delete the .part file on failure: a leftover .part with non-ZIP
+     * content (e.g. an HTTP 404 error page) would corrupt the next resume
+     * attempt by appending real ZIP bytes after garbage content. */
+    if (result != 0) {
+        remove(part_path);
+    }
+
     free(part_path);
     return result;
 }
@@ -705,31 +707,3 @@ int scraper_download_mod(const char *mod_id, const char *dest_path, scraper_prog
     return perform_download(url, dest_path, progress_cb_fn, userdata, 1);
 }
 
-int scraper_download_screenshots(const char *mod_id, int n_screenshots, const char *dest_dir) {
-    int i;
-    struct timespec delay;
-    if (!mod_id || !dest_dir) {
-        return -1;
-    }
-    if (util_mkdir_p(dest_dir) != 0) {
-        return -1;
-    }
-    delay.tv_sec = 0;
-    delay.tv_nsec = 500000000L;
-    for (i = 1; i <= n_screenshots; ++i) {
-        char filename[32];
-        char path[1024];
-        char url[256];
-        snprintf(filename, sizeof(filename), "%d.png", i);
-        snprintf(path, sizeof(path), "%s/%s", dest_dir, filename);
-        if (util_file_exists(path)) {
-            continue;
-        }
-        snprintf(url, sizeof(url), SDLPOPMOD_SCREENSHOT_URL_FMT, mod_id, i);
-        if (perform_download(url, path, NULL, NULL, 0) != 0) {
-            return -1;
-        }
-        nanosleep(&delay, NULL);
-    }
-    return 0;
-}

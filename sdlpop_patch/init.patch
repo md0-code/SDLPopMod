@@ -1,0 +1,52 @@
+diff --git a/src/seg000.c b/src/seg000.c
+index 3701636..1d0fd4c 100644
+--- a/src/seg000.c
++++ b/src/seg000.c
+@@ -19,6 +19,9 @@ The authors of this program may be contacted at https://forum.princed.org
+ */
+ 
+ #include "common.h"
++#ifdef SDLPOPMOD_ENABLED
++#include "sdlpopmod_hook.h"
++#endif
+ #include <setjmp.h>
+ #define _USE_MATH_DEFINES
+ #include <math.h>
+@@ -201,6 +204,11 @@ void start_game() {
+ 		first_start = 0;
+ 		setjmp(/*&*/setjmp_buf);
+ 	} else {
++#ifdef SDLPOPMOD_ENABLED
++		if (start_level < 0) {
++			sdlpopmod_on_return_to_menu();
++		}
++#endif
+ 		draw_rect(&screen_rect, color_0_black);
+ 		show_quotes();
+ 		clear_screen_and_sounds();
+diff --git a/src/seg009.c b/src/seg009.c
+index a6c496e..8ba52ca 100644
+--- a/src/seg009.c
++++ b/src/seg009.c
+@@ -34,6 +34,10 @@ The authors of this program may be contacted at https://forum.princed.org
+ #include <proto/dos.h>
+ #endif
+ 
++#ifdef SDLPOPMOD_ENABLED
++#include "sdlpopmod_hook.h"
++#endif
++
+ // Most functions in this file are different from those in the original game.
+ 
+ void sdlperror(const char* header) {
+@@ -2637,6 +2641,10 @@ void set_gr_mode(byte grmode) {
+ 	apply_aspect_ratio();
+ 	window_resized();
+ 
++#ifdef SDLPOPMOD_ENABLED
++	sdlpopmod_init();
++#endif
++
+ 	/* Migration to SDL2: everything is still blitted to onscreen_surface_, however:
+ 	 * SDL2 renders textures to the screen instead of surfaces; so, every screen
+ 	 * update causes the onscreen_surface_ to be copied into the target_texture, which is

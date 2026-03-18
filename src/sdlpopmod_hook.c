@@ -7,8 +7,13 @@
 #include "scraper.h"
 #include "ui.h"
 #include "util.h"
+#if !defined(SDLPOPMOD_HOOK_PREVIEW)
+#include "common.h"
+#endif
 
 #include <SDL.h>
+#include <curl/curl.h>
+#include <time.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,22 +23,74 @@
 #error "sdlpopmod_hook.c must only be compiled in the SDLPoP-integrated build."
 #endif
 
-/*
- * SDLPoP globals — exact names must be confirmed from the target SDLPoP source
- * (typically declared in seg009.c / main.c). Update once the target commit has
- * been reviewed as part of the Phase 3 source study task.
- */
+#if defined(SDLPOPMOD_HOOK_PREVIEW)
 extern SDL_Window   *window_;
 extern SDL_Renderer *renderer_;
+#endif
 
 typedef struct {
     char *data_dir;
     char *ini_path;
     char  active_mod_id[32];
+    int   pending_levelset_switch;
+    int   saves_swapped_in;   /* 1 when per-mod saves are in the active save dir */
     int   initialized;
 } SDLPopModState;
 
 static SDLPopModState g_state;
+
+static int sdlpopmod_parse_mod_id_from_levelset(const char *levelset, char out_mod_id[32])
+{
+    const char *slash;
+    size_t len;
+
+    if (!levelset || !*levelset || !out_mod_id) {
+        return 0;
+    }
+    slash = strchr(levelset, '/');
+    if (!slash || strcmp(slash, "/extracted") != 0) {
+        return 0;
+    }
+    len = (size_t)(slash - levelset);
+    if (len == 0 || len >= 32) {
+        return 0;
+    }
+    memcpy(out_mod_id, levelset, len);
+    out_mod_id[len] = '\0';
+    return 1;
+}
+
+static void sdlpopmod_load_persisted_active_mod_id(char out_mod_id[32])
+{
+    char *active_mod_id = NULL;
+
+    if (!out_mod_id) {
+        return;
+    }
+    out_mod_id[0] = '\0';
+
+    active_mod_id = db_get_setting("active_mod_id");
+    if (active_mod_id && *active_mod_id) {
+        snprintf(out_mod_id, 32, "%s", active_mod_id);
+        free(active_mod_id);
+        return;
+    }
+    free(active_mod_id);
+
+    if (g_state.ini_path) {
+        IniDoc *doc = spm_ini_load(g_state.ini_path);
+        if (doc) {
+            const char *levelset = spm_ini_get(doc, "General", "levelset");
+            if ((!levelset || !*levelset)) {
+                levelset = spm_ini_get(doc, "general", "levelset");
+            }
+            if (sdlpopmod_parse_mod_id_from_levelset(levelset, out_mod_id)) {
+                db_set_setting("active_mod_id", out_mod_id);
+            }
+            spm_ini_free(doc);
+        }
+    }
+}
 
 /* Public domain 8x8 bitmap font, same visual style as the standalone UI. */
 static const unsigned char font8x8_basic[128][8] = {
@@ -84,7 +141,8 @@ static const unsigned char font8x8_basic[128][8] = {
  * Levelset helper
  * ---------------------------------------------------------------------------*/
 
-static int set_levelset(const char *ini_path, const char *levelset_path)
+static int set_levelset(const char *ini_path, const char *mods_dir,
+                        const char *levelset_name)
 {
     IniDoc *doc = spm_ini_load(ini_path);
     int rc;
@@ -92,48 +150,108 @@ static int set_levelset(const char *ini_path, const char *levelset_path)
     if (!doc) {
         return -1;
     }
-    spm_ini_set(doc, "levelset", "levelset_name",
-                levelset_path ? levelset_path : "");
+    spm_ini_set(doc, "General", "mods_folder", mods_dir ? mods_dir : "levels");
+    spm_ini_set(doc, "General", "levelset",
+                (levelset_name && levelset_name[0] != '\0') ? levelset_name : "original");
     rc = spm_ini_save(doc, ini_path);
     spm_ini_free(doc);
     return rc;
 }
 
+static void request_levelset_switch(void)
+{
+#if !defined(SDLPOPMOD_HOOK_PREVIEW)
+    g_state.pending_levelset_switch = 1;
+    last_key_scancode = (int)SDL_SCANCODE_R | WITH_CTRL;
+#endif
+}
+
+static void reload_levelset_runtime_state(void)
+{
+#if !defined(SDLPOPMOD_HOOK_PREVIEW)
+    load_global_options();
+    load_mod_options();
+#endif
+}
+
 /* ---------------------------------------------------------------------------
- * Background catalog sync
+ * Background catalog sync + auto-download
+ *
+ * The thread:
+ *   1. If the catalog is stale (or absent), fetches mods.xml from the server
+ *      and upserts into levels/levels.xml.
+ *   2. Queries all mods that are not yet fully downloaded (is_downloaded != 2),
+ *      ordered oldest-first, and downloads each one in turn.
+ *   Already-downloaded mods are skipped automatically because they are absent
+ *   from the db_query_pending_download_ids result set.
  * ---------------------------------------------------------------------------*/
 
-static int sync_thread_fn(void *data)
+static int download_mod(const char *mod_id, const char *data_dir);
+
+/* Return 1 if the last XML fetch recorded in the DB is still within the
+ * configured max-age window; 0 otherwise (includes first run). */
+static int catalog_is_fresh(void) {
+    char *last = db_get_setting("last_xml_fetch");
+    int fresh = 0;
+    if (last) {
+        int Y, M, D, h, m, s;
+        if (sscanf(last, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
+            struct tm t;
+            time_t ts, now;
+            memset(&t, 0, sizeof(t));
+            t.tm_year = Y - 1900; t.tm_mon = M - 1; t.tm_mday = D;
+            t.tm_hour = h; t.tm_min = m; t.tm_sec = s; t.tm_isdst = -1;
+#ifdef _WIN32
+            ts = _mkgmtime(&t);
+#else
+            ts = timegm(&t);
+#endif
+            now = time(NULL);
+            fresh = (ts != (time_t)-1 && now != (time_t)-1 &&
+                     difftime(now, ts) < (double)SDLPOPMOD_DEFAULT_CACHE_MAX_AGE_SECONDS);
+        }
+        free(last);
+    }
+    return fresh;
+}
+
+static int sync_and_download_thread_fn(void *data)
 {
-    const char   *data_dir   = (const char *)data;
-    char         *cache_dir  = util_path_join(data_dir, "cache");
-    char         *cache_path = util_path_join(cache_dir, "mods.xml");
-    char         *xml        = NULL;
-    ModMetadata  *mods       = NULL;
-    int           count      = 0;
-    char         *fetched_at = NULL;
+    const char   *data_dir    = (const char *)data;
+    char         *xml         = NULL;
+    ModMetadata  *mods        = NULL;
+    int           count       = 0;
+    char         *fetched_at  = NULL;
+    char        **pending_ids = NULL;
+    int           pending_count = 0;
+    int           i;
 
-    if (!cache_dir || !cache_path || util_mkdir_p(cache_dir) != 0) {
-        goto cleanup;
+    /* Step 1: sync catalog (skip if recently fetched) */
+    if (!catalog_is_fresh()) {
+        xml = scraper_download_mods_xml();
+        if (xml && scraper_parse_mods_xml(xml, &mods, &count) == 0) {
+            fetched_at = util_iso8601_now();
+            if (fetched_at) {
+                db_upsert_mods(mods, count, fetched_at);
+                db_set_setting("last_xml_fetch", fetched_at);
+            }
+        }
     }
 
-    xml = scraper_fetch_mods_xml(cache_path);
-    if (!xml || scraper_parse_mods_xml(xml, &mods, &count) != 0) {
-        goto cleanup;
+    /* Step 2: download all pending mods, oldest-first */
+    if (db_query_pending_download_ids(&pending_ids, &pending_count) == 0) {
+        for (i = 0; i < pending_count; ++i) {
+            ui_notify_auto_download(pending_ids[i]);
+            download_mod(pending_ids[i], data_dir);
+            ui_notify_auto_download(NULL);  /* triggers list refresh */
+            free(pending_ids[i]);
+        }
+        free(pending_ids);
     }
 
-    fetched_at = util_iso8601_now();
-    if (fetched_at) {
-        db_upsert_mods(mods, count, fetched_at);
-        db_set_setting("last_xml_fetch", fetched_at);
-    }
-
-cleanup:
     mod_metadata_array_free(mods, count);
     free(fetched_at);
     free(xml);
-    free(cache_path);
-    free(cache_dir);
     return 0;
 }
 
@@ -149,7 +267,7 @@ static void download_progress_cb(const char *label, long long current,
 
 static int download_mod(const char *mod_id, const char *data_dir)
 {
-    char *mods_dir     = util_path_join(data_dir, "mods");
+    char *mods_dir     = util_path_join(data_dir, "levels");
     char *mod_dir      = util_path_join(mods_dir, mod_id);
     char *archive_path = util_path_join(mod_dir, "archive.zip");
     char *extract_dir  = util_path_join(mod_dir, "extracted");
@@ -158,6 +276,19 @@ static int download_mod(const char *mod_id, const char *data_dir)
 
     if (!mods_dir || !mod_dir || !archive_path || !extract_dir ||
         util_mkdir_p(mod_dir) != 0) {
+        goto cleanup;
+    }
+
+    /* If the archive and extracted directory are both present from a prior run,
+     * skip re-downloading and re-extracting — just re-mark the mod as
+     * downloaded.  This handles the case where the database file (levels.json)
+     * was lost or not yet persisted (e.g. after a clean dist build) while the
+     * actual mod files are still intact on disk. */
+    if (util_file_exists(archive_path) && util_file_exists(extract_dir)) {
+        downloaded_at = util_iso8601_now();
+        if (downloaded_at && db_mark_downloaded(mod_id, 2, downloaded_at, extract_dir) == 0) {
+            rc = 0;
+        }
         goto cleanup;
     }
 
@@ -186,7 +317,7 @@ cleanup:
 
 static int cb_refresh_catalog(void *userdata)
 {
-    return sync_thread_fn(userdata);
+    return sync_and_download_thread_fn(userdata);
 }
 
 static int cb_download_mod(const char *mod_id, void *userdata)
@@ -200,9 +331,12 @@ static int cb_download_mod(const char *mod_id, void *userdata)
 
 void sdlpopmod_init(void)
 {
-    char *active_mod_id;
+    char *exe_dir;
 
     memset(&g_state, 0, sizeof(g_state));
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
     g_state.data_dir = util_resolve_data_dir(NULL);
     if (!g_state.data_dir) {
         return;
@@ -212,19 +346,40 @@ void sdlpopmod_init(void)
         return;
     }
 
-    g_state.ini_path = util_strdup("SDLPoP.ini");
+    exe_dir = util_exe_dir();
+    if (exe_dir) {
+        g_state.ini_path = util_path_join(exe_dir, "SDLPoP.ini");
+        free(exe_dir);
+    }
+    if (!g_state.ini_path) {
+        g_state.ini_path = util_strdup("SDLPoP.ini");
+    }
 
-    active_mod_id = db_get_setting("active_mod_id");
-    if (active_mod_id) {
-        snprintf(g_state.active_mod_id, sizeof(g_state.active_mod_id),
-                 "%s", active_mod_id);
-        free(active_mod_id);
+    sdlpopmod_load_persisted_active_mod_id(g_state.active_mod_id);
+    if (g_state.active_mod_id[0] != '\0') {
+        char *mods_dir;
+        char  levelset_buf[64];
+
+        /* Re-apply the saved levelset so the game starts on the correct mod
+         * without requiring the user to re-select it every restart. */
+        mods_dir = util_path_join(g_state.data_dir, "levels");
+        if (mods_dir) {
+            snprintf(levelset_buf, sizeof(levelset_buf),
+                     "%s/extracted", g_state.active_mod_id);
+            set_levelset(g_state.ini_path, mods_dir, levelset_buf);
+            if (saves_init(g_state.data_dir, g_state.ini_path) == 0 &&
+                saves_swap_in(g_state.active_mod_id) == 0) {
+                g_state.saves_swapped_in = 1;
+            }
+            free(mods_dir);
+        }
+        db_set_setting("selected_mod_id", g_state.active_mod_id);
     }
 
     g_state.initialized = 1;
 
-    /* Spawn background thread to sync catalog — non-blocking. */
-    SDL_CreateThread(sync_thread_fn, "sdlpopmod_sync", g_state.data_dir);
+    /* Spawn background thread to sync catalog and auto-download pending mods. */
+    SDL_CreateThread(sync_and_download_thread_fn, "sdlpopmod_sync", g_state.data_dir);
 }
 
 void sdlpopmod_open_mod_list(void)
@@ -233,8 +388,8 @@ void sdlpopmod_open_mod_list(void)
     char        *selected;
     char        *mods_dir    = NULL;
     char        *mod_dir     = NULL;
-    char        *extract_dir = NULL;
     char        *played_at   = NULL;
+    char         levelset_name_buf[64];
 
     if (!g_state.initialized || !window_ || !renderer_) {
         return;
@@ -249,11 +404,17 @@ void sdlpopmod_open_mod_list(void)
         return;
     }
 
-    selected = (char *)ui_run_browser(window_, renderer_);
+    selected = (char *)ui_run_native_menu();
     ui_shutdown();
 
     if (!selected) {
         return; /* Escape — no change */
+    }
+
+    mods_dir = util_path_join(g_state.data_dir, "levels");
+    if (!mods_dir) {
+        free(selected);
+        return;
     }
 
     /*
@@ -262,64 +423,86 @@ void sdlpopmod_open_mod_list(void)
      * clears the levelset and restores the vanilla saves.
      */
     if (strcmp(selected, SDLPOPMOD_ORIGINAL_ID) == 0) {
-        if (g_state.active_mod_id[0] != '\0' &&
+        if (g_state.saves_swapped_in &&
             saves_init(g_state.data_dir, g_state.ini_path) == 0) {
             saves_swap_out(g_state.active_mod_id);
+            g_state.saves_swapped_in = 0;
         }
-        set_levelset(g_state.ini_path, "");
-        db_set_setting("active_mod_id", NULL);
-        g_state.active_mod_id[0] = '\0';
+        if (set_levelset(g_state.ini_path, mods_dir, NULL) == 0) {
+            reload_levelset_runtime_state();
+            db_set_setting("active_mod_id", NULL);
+            db_set_setting("selected_mod_id", SDLPOPMOD_ORIGINAL_ID);
+            g_state.active_mod_id[0] = '\0';
+            request_levelset_switch();
+        }
+        free(mods_dir);
         free(selected);
         return;
     }
 
-    mods_dir    = util_path_join(g_state.data_dir, "mods");
     mod_dir     = util_path_join(mods_dir, selected);
-    extract_dir = util_path_join(mod_dir, "extracted");
-    if (!mods_dir || !mod_dir || !extract_dir) {
+    if (!mod_dir) {
         goto cleanup;
     }
 
+    snprintf(levelset_name_buf, sizeof(levelset_name_buf), "%s/extracted", selected);
+
     if (saves_init(g_state.data_dir, g_state.ini_path) == 0) {
-        saves_swap_in(selected);
+        if (g_state.saves_swapped_in &&
+            strcmp(g_state.active_mod_id, selected) != 0) {
+            saves_swap_out(g_state.active_mod_id);
+            g_state.saves_swapped_in = 0;
+        }
+        if (!g_state.saves_swapped_in) {
+            saves_swap_in(selected);
+            g_state.saves_swapped_in = 1;
+        }
     }
-    if (set_levelset(g_state.ini_path, extract_dir) != 0) {
+    if (set_levelset(g_state.ini_path, mods_dir, levelset_name_buf) != 0) {
         goto cleanup;
     }
+
+    reload_levelset_runtime_state();
 
     snprintf(g_state.active_mod_id, sizeof(g_state.active_mod_id),
              "%s", selected);
     played_at = util_iso8601_now();
     db_record_mod_played(selected, played_at);
     db_set_setting("active_mod_id", selected);
+    db_set_setting("selected_mod_id", selected);
+    request_levelset_switch();
 
 cleanup:
     free(played_at);
     free(mods_dir);
     free(mod_dir);
-    free(extract_dir);
     free(selected);
 }
 
 void sdlpopmod_on_return_to_menu(void)
 {
-    IniDoc *doc;
+    if (!g_state.initialized) {
+        return;
+    }
 
-    if (!g_state.initialized || g_state.active_mod_id[0] == '\0') {
+#if !defined(SDLPOPMOD_HOOK_PREVIEW)
+    if (g_state.pending_levelset_switch) {
+        g_state.pending_levelset_switch = 0;
+        return;
+    }
+#endif
+
+    /* Only swap saves out when they were actually swapped in for a mod.
+     * The levelset is intentionally NOT reset here so the selected mod
+     * persists across deaths and restarts.  The user must explicitly pick
+     * "Original Game" in the mod list to switch back. */
+    if (!g_state.saves_swapped_in) {
         return;
     }
 
     if (saves_init(g_state.data_dir, g_state.ini_path) == 0) {
         saves_swap_out(g_state.active_mod_id);
     }
-
-    doc = spm_ini_load(g_state.ini_path);
-    if (doc) {
-        spm_ini_set(doc, "levelset", "levelset_name", "");
-        spm_ini_save(doc, g_state.ini_path);
-        spm_ini_free(doc);
-    }
-
-    db_set_setting("active_mod_id", NULL);
+    g_state.saves_swapped_in = 0;
     g_state.active_mod_id[0] = '\0';
 }

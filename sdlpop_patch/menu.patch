@@ -1,0 +1,42 @@
+diff --git a/src/menu.c b/src/menu.c
+index 469fd13..4b0ff37 100644
+--- a/src/menu.c
++++ b/src/menu.c
+@@ -19,6 +19,9 @@ The authors of this program may be contacted at https://forum.princed.org
+ */
+ 
+ #include "common.h"
++#ifdef SDLPOPMOD_ENABLED
++#include "sdlpopmod_hook.h"
++#endif
+ 
+ #ifdef USE_MENU
+ 
+@@ -68,6 +71,7 @@ enum pause_menu_item_ids {
+ 	PAUSE_MENU_SAVE_GAME,
+ 	PAUSE_MENU_LOAD_GAME,
+ 	PAUSE_MENU_RESTART_LEVEL,
++	PAUSE_MENU_CUSTOM_LEVELS,
+ 	PAUSE_MENU_SETTINGS,
+ 	PAUSE_MENU_RESTART_GAME,
+ 	PAUSE_MENU_QUIT_GAME,
+@@ -89,6 +93,7 @@ pause_menu_item_type pause_menu_items[] = {
+ 		{.id = PAUSE_MENU_LOAD_GAME,     .text = "QUICKLOAD (F9)"},
+ #endif
+ 		{.id = PAUSE_MENU_RESTART_LEVEL, .text = "RESTART LEVEL"},
++		{.id = PAUSE_MENU_CUSTOM_LEVELS, .text = "CUSTOM LEVELS"},
+ 		{.id = PAUSE_MENU_SETTINGS,      .text = "SETTINGS"},
+ 		{.id = PAUSE_MENU_RESTART_GAME,  .text = "RESTART GAME"},
+ 		{.id = PAUSE_MENU_QUIT_GAME,     .text = "QUIT GAME"},
+@@ -1276,6 +1281,11 @@ void pause_menu_clicked(pause_menu_item_type* item) {
+ 		case PAUSE_MENU_RESTART_LEVEL:
+ 			last_key_scancode = SDL_SCANCODE_A | WITH_CTRL;
+ 			break;
++		case PAUSE_MENU_CUSTOM_LEVELS:
++#ifdef SDLPOPMOD_ENABLED
++			sdlpopmod_open_mod_list();
++#endif
++			break;
+ 		case PAUSE_MENU_SETTINGS:
+ 			drawn_menu = 1;
+ 			hovering_pause_menu_item = SETTINGS_MENU_GENERAL;

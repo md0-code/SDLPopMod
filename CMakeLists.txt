@@ -5,15 +5,37 @@ project(SDLPopMod C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
+
+if(MSVC)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+endif()
 
 option(SDLPOPMOD_BUILD_TESTS "Build SDLPopMod unit tests" ON)
-option(SDLPOPMOD_BUILD_HOOK_PREVIEW "Build the SDLPoP hook preview shared library" ON)
 
-find_package(PkgConfig REQUIRED)
-find_package(CURL REQUIRED)
-find_package(SQLite3 REQUIRED)
-pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
-pkg_check_modules(SDL2_IMAGE REQUIRED IMPORTED_TARGET SDL2_image)
+find_package(CURL QUIET CONFIG)
+if(NOT TARGET CURL::libcurl)
+    find_package(CURL REQUIRED MODULE)
+endif()
+
+set(SDL2_TARGET "")
+set(SDL2_MAIN_TARGET "")
+
+find_package(SDL2 QUIET CONFIG)
+if(TARGET SDL2::SDL2)
+    set(SDL2_TARGET SDL2::SDL2)
+elseif(TARGET SDL2::SDL2-static)
+    set(SDL2_TARGET SDL2::SDL2-static)
+endif()
+if(TARGET SDL2::SDL2main)
+    set(SDL2_MAIN_TARGET SDL2::SDL2main)
+endif()
+
+if(NOT SDL2_TARGET)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    set(SDL2_TARGET PkgConfig::SDL2)
+endif()
 
 add_library(sdlpopmod_core
     src/util.c
@@ -36,44 +58,28 @@ target_compile_definitions(sdlpopmod_core PUBLIC _POSIX_C_SOURCE=200809L)
 target_link_libraries(sdlpopmod_core
     PUBLIC
         CURL::libcurl
-        SQLite::SQLite3
 )
 
 if(UNIX)
     target_link_libraries(sdlpopmod_core PUBLIC m)
 endif()
 
-add_executable(sdlpopmod
-    src/launcher.c
+add_library(SDLPopMod SHARED
+    src/hook_preview_stubs.c
+    src/sdlpopmod_hook.c
     src/ui.c
 )
 
-target_link_libraries(sdlpopmod PRIVATE
+target_link_libraries(SDLPopMod PRIVATE
     sdlpopmod_core
-    PkgConfig::SDL2
-    PkgConfig::SDL2_IMAGE
+    ${SDL2_TARGET}
 )
 
-target_compile_definitions(sdlpopmod PRIVATE SDLPOPMOD_STANDALONE=1)
-
-if(SDLPOPMOD_BUILD_HOOK_PREVIEW)
-    add_library(sdlpopmod_hook_preview SHARED
-        src/sdlpopmod_hook.c
-        src/ui.c
-    )
-
-    target_link_libraries(sdlpopmod_hook_preview PRIVATE
-        sdlpopmod_core
-        PkgConfig::SDL2
-        PkgConfig::SDL2_IMAGE
-    )
-
-    if(UNIX AND NOT APPLE)
-        target_link_libraries(sdlpopmod_hook_preview PRIVATE dl)
-    endif()
-
-    target_compile_definitions(sdlpopmod_hook_preview PRIVATE SDLPOPMOD_ENABLED=1)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(SDLPopMod PRIVATE dl)
 endif()
+
+target_compile_definitions(SDLPopMod PRIVATE SDLPOPMOD_ENABLED=1 SDLPOPMOD_HOOK_PREVIEW=1)
 
 if(SDLPOPMOD_BUILD_TESTS)
     enable_testing()

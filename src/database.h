@@ -23,7 +23,6 @@ typedef struct {
     char *description;
     char *authors;
     char *tags;
-    char *screenshot_path;
     char *extracted_path;
     char *last_played_at;
     int pop_version;
@@ -31,7 +30,6 @@ typedef struct {
     int levels_changed;
     int altered_graphics;
     int altered_audio;
-    int n_screenshots;
     int is_downloaded;
     int play_count;
     double enjoyment_score;
@@ -49,7 +47,15 @@ int db_get_mod_count(void);
 int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *out_count);
 void db_free_browse_entries(DbModBrowseEntry *entries, int count);
 int db_mark_downloaded(const char *mod_id, int is_downloaded, const char *downloaded_at, const char *extracted_path);
-int db_set_screenshot_path(const char *mod_id, int idx, const char *local_path);
 int db_record_mod_played(const char *mod_id, const char *played_at);
+
+/*
+ * Returns a heap-allocated array of mod IDs that have not yet been fully
+ * downloaded (is_downloaded != 2), ordered oldest-first (creation_year ASC,
+ * then id ASC for stability).  The caller owns every string and must free
+ * each element as well as the array itself.  *out_count is set to the number
+ * of returned IDs.  Returns 0 on success, -1 on error.
+ */
+int db_query_pending_download_ids(char ***out_ids, int *out_count);
 
 #endif

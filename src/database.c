@@ -1,596 +1,1021 @@
+/*
+ * database.c — XML-backed level store.
+ *
+ * All catalog metadata and per-level local state are persisted as
+ *   <data_dir>/levels/levels.xml
+ *
+ * The file is read once on db_open() into an in-memory array of JLevel
+ * records plus a small settings table.  Every mutating call rewrites the
+ * file atomically (write to .tmp, then rename/MoveFileEx).
+ *
+ * Thread safety: a platform mutex guards every public function that
+ * touches g_levels / g_settings.  db_open() is always called from the
+ * main thread before any background threads are started, so
+ * lock_init() is inherently single-threaded at first call.
+ */
+
 #include "database.h"
 #include "util.h"
 
-#include <sqlite3.h>
-
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static sqlite3 *g_db = NULL;
+/* -------------------------------------------------------------------------
+ * Platform mutex shim
+ * -------------------------------------------------------------------------*/
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+static CRITICAL_SECTION g_cs;
+static void lock_init(void)    { InitializeCriticalSection(&g_cs); }
+static void lock_acquire(void) { EnterCriticalSection(&g_cs); }
+static void lock_release(void) { LeaveCriticalSection(&g_cs); }
+#else
+#  include <pthread.h>
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void lock_init(void)    { (void)0; }
+static void lock_acquire(void) { pthread_mutex_lock(&g_mutex); }
+static void lock_release(void) { pthread_mutex_unlock(&g_mutex); }
+#endif
 
-static int step_done(sqlite3_stmt *stmt) {
-    if (sqlite3_step(stmt) != SQLITE_DONE) {
-        fprintf(stderr, "SQLite step error: %s\n", sqlite3_errmsg(g_db));
-        return -1;
+/* -------------------------------------------------------------------------
+ * In-memory model
+ * -------------------------------------------------------------------------*/
+typedef struct { int id; char *name; int type; } JAuthor;
+typedef struct { int id; char *name;            } JTag;
+
+typedef struct {
+    char   *id;
+    char   *name;
+    int     pop_version;
+    int     creation_year;
+    char   *description;
+    int     starting_minutes;
+    char   *cheat_code;
+    int     altered_graphics;
+    int     altered_audio;
+    int     levels_changed;
+    double  enjoyment_score;
+    double  difficulty_score;
+    char   *s_executable_sdlpop;
+    char   *xml_fetched_at;
+    /* local mutable state */
+    int     is_downloaded;
+    char   *downloaded_at;
+    char   *extracted_path;
+    int     play_count;
+    char   *last_played_at;
+    /* related arrays */
+    JAuthor *authors;
+    int      authors_count;
+    JTag    *tags;
+    int      tags_count;
+} JLevel;
+
+#define MAX_SETTINGS 16
+typedef struct { char *key; char *value; } JSetting;
+
+static JLevel   *g_levels          = NULL;
+static int       g_levels_count    = 0;
+static int       g_levels_capacity = 0;
+static JSetting  g_settings[MAX_SETTINGS];
+static int       g_settings_count  = 0;
+static char     *g_store_path      = NULL;
+static int       g_open            = 0;
+
+/* -------------------------------------------------------------------------
+ * Internal helpers
+ * -------------------------------------------------------------------------*/
+static void jauthors_free(JAuthor *a, int n) {
+    int i; for (i = 0; i < n; ++i) free(a[i].name); free(a);
+}
+static void jtags_free(JTag *t, int n) {
+    int i; for (i = 0; i < n; ++i) free(t[i].name); free(t);
+}
+static void jlevel_free(JLevel *lv) {
+    int i;
+    if (!lv) return;
+    free(lv->id); free(lv->name); free(lv->description);
+    free(lv->cheat_code); free(lv->s_executable_sdlpop); free(lv->xml_fetched_at);
+    free(lv->downloaded_at); free(lv->extracted_path); free(lv->last_played_at);
+    jauthors_free(lv->authors, lv->authors_count);
+    jtags_free(lv->tags, lv->tags_count);
+    memset(lv, 0, sizeof(*lv));
+}
+
+static void store_reset(void) {
+    int i;
+    for (i = 0; i < g_levels_count; ++i) jlevel_free(&g_levels[i]);
+    free(g_levels); g_levels = NULL; g_levels_count = 0; g_levels_capacity = 0;
+    for (i = 0; i < g_settings_count; ++i) {
+        free(g_settings[i].key); free(g_settings[i].value);
+    }
+    g_settings_count = 0;
+    free(g_store_path); g_store_path = NULL;
+}
+
+static JLevel *find_level(const char *id) {
+    int i;
+    if (!id) return NULL;
+    for (i = 0; i < g_levels_count; ++i)
+        if (g_levels[i].id && strcmp(g_levels[i].id, id) == 0) return &g_levels[i];
+    return NULL;
+}
+
+static JLevel *ensure_level(const char *id) {
+    JLevel *lv = find_level(id);
+    if (lv) return lv;
+    if (g_levels_count == g_levels_capacity) {
+        int nc = g_levels_capacity == 0 ? 64 : g_levels_capacity * 2;
+        JLevel *nb = (JLevel *)realloc(g_levels, (size_t)nc * sizeof(*nb));
+        if (!nb) return NULL;
+        g_levels = nb; g_levels_capacity = nc;
+    }
+    lv = &g_levels[g_levels_count++];
+    memset(lv, 0, sizeof(*lv));
+    lv->id = util_strdup(id);
+    return lv->id ? lv : NULL;
+}
+
+/* -------------------------------------------------------------------------
+ * XML parser/writer helpers
+ * -------------------------------------------------------------------------*/
+
+/* Decode XML character entities in-place; return the modified string. */
+static char *xdecode(char *s) {
+    char *r = s, *w = s;
+    if (!s) return s;
+    while (*r) {
+        if (*r != '&') { *w++ = *r++; continue; }
+        if      (strncmp(r, "&amp;",  5) == 0) { *w++ = '&';  r += 5; }
+        else if (strncmp(r, "&lt;",   4) == 0) { *w++ = '<';  r += 4; }
+        else if (strncmp(r, "&gt;",   4) == 0) { *w++ = '>';  r += 4; }
+        else if (strncmp(r, "&quot;", 6) == 0) { *w++ = '"';  r += 6; }
+        else if (strncmp(r, "&apos;", 6) == 0) { *w++ = '\''; r += 6; }
+        else { *w++ = *r++; }
+    }
+    *w = '\0';
+    return s;
+}
+
+/* Return a malloc'd, entity-decoded value of attribute `attr' in `tag_buf'.
+ * The attribute name must be preceded by whitespace (or be at the start).
+ * Returns NULL when not found. */
+static char *xa_find(const char *tag_buf, const char *attr) {
+    size_t alen = strlen(attr);
+    const char *p = tag_buf;
+    while (*p) {
+        const char *found = strstr(p, attr);
+        if (!found) return NULL;
+        /* Left word-boundary: must be preceded by whitespace or be start. */
+        if (found != tag_buf && !isspace((unsigned char)found[-1])) { p = found + 1; continue; }
+        {   const char *q = found + alen;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q != '=') { p = found + 1; continue; }
+            q++;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q != '"' && *q != '\'') { p = found + 1; continue; }
+            {   char qc = *q++;
+                const char *start = q;
+                const char *end   = strchr(start, qc);
+                if (!end) return NULL;
+                {   char *v = util_strndup(start, (size_t)(end - start));
+                    if (v) xdecode(v);
+                    return v;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+/* -------------------------------------------------------------------------
+ * XML parser for levels/levels.xml
+ * -------------------------------------------------------------------------*/
+
+/* Assign the text content of a <level> child element to the JLevel struct.
+ * Nullable fields are only updated when `text' is non-empty. */
+static void xlevel_set_text(JLevel *lv, const char *field, const char *text) {
+    if      (strcmp(field, "name")                == 0) { free(lv->name);              lv->name              = util_strdup(text); }
+    else if (strcmp(field, "description")         == 0) { free(lv->description);       lv->description       = util_strdup(text); }
+    else if (strcmp(field, "cheat_code")          == 0) { free(lv->cheat_code);        lv->cheat_code        = util_strdup(text); }
+    else if (strcmp(field, "s_executable_sdlpop") == 0) { free(lv->s_executable_sdlpop); lv->s_executable_sdlpop = util_strdup(text); }
+    else if (strcmp(field, "xml_fetched_at")      == 0) { if (*text) { free(lv->xml_fetched_at);  lv->xml_fetched_at  = util_strdup(text); } }
+    else if (strcmp(field, "downloaded_at")       == 0) { if (*text) { free(lv->downloaded_at);   lv->downloaded_at   = util_strdup(text); } }
+    else if (strcmp(field, "extracted_path")      == 0) { if (*text) { free(lv->extracted_path);  lv->extracted_path  = util_strdup(text); } }
+    else if (strcmp(field, "last_played_at")      == 0) { if (*text) { free(lv->last_played_at);  lv->last_played_at  = util_strdup(text); } }
+}
+
+static int parse_store(const char *xml, size_t len) {
+    const char *cursor  = xml;
+    const char *xml_end = xml + len;
+    /* Parser state */
+    int in_settings = 0, in_levels = 0;
+    int in_level = 0, in_authors = 0, in_tags = 0;
+    char child_elem[64]  = {0};
+    char setting_key[64] = {0};
+    JLevel cur;
+    memset(&cur, 0, sizeof(cur));
+
+    while (cursor < xml_end) {
+        const char *lt = (const char *)memchr(cursor, '<', (size_t)(xml_end - cursor));
+        if (!lt) break;
+
+        /* ---- Text content between this position and the '<' ---- */
+        if (lt > cursor) {
+            if (in_level && !in_authors && !in_tags && child_elem[0]) {
+                char *raw = util_strndup(cursor, (size_t)(lt - cursor));
+                if (raw) {
+                    xdecode(raw);
+                    xlevel_set_text(&cur, child_elem, util_trim(raw));
+                    free(raw);
+                }
+            } else if (in_settings && setting_key[0]) {
+                char *raw = util_strndup(cursor, (size_t)(lt - cursor));
+                if (raw && g_settings_count < MAX_SETTINGS) {
+                    char *trimmed;
+                    xdecode(raw);
+                    trimmed = util_trim(raw);
+                    g_settings[g_settings_count].key   = util_strdup(setting_key);
+                    g_settings[g_settings_count].value = *trimmed ? util_strdup(trimmed) : NULL;
+                    ++g_settings_count;
+                    setting_key[0] = '\0';  /* consumed; don't add again on </s> */
+                }
+                free(raw);
+            }
+        }
+
+        /* ---- Skip XML comments ---- */
+        if (strncmp(lt, "<!--", 4) == 0) {
+            const char *ce = strstr(lt + 4, "-->");
+            cursor = ce ? ce + 3 : xml_end;
+            continue;
+        }
+
+        /* ---- Parse the tag ---- */
+        {   const char *gt = (const char *)memchr(lt, '>', (size_t)(xml_end - lt));
+            if (!gt) break;
+            {   size_t tlen = (size_t)(gt - lt - 1);
+                char *tag = util_strndup(lt + 1, tlen);
+                if (!tag) return -1;
+
+                /* Skip processing instructions */
+                if (tag[0] == '?') { free(tag); cursor = gt + 1; continue; }
+
+                /* Self-closing? Strip the trailing '/'. */
+                {   int sc = (tlen > 0 && tag[tlen - 1] == '/');
+                    if (sc) tag[--tlen] = '\0';
+
+                    if (tag[0] == '/') {
+                        /* --- Closing tag --- */
+                        char *name = util_trim(tag + 1);
+                        if      (strcmp(name, "settings") == 0) { in_settings = 0; }
+                        else if (strcmp(name, "levels")   == 0) { in_levels   = 0; }
+                        else if (strcmp(name, "level")    == 0) {
+                            if (cur.id && cur.pop_version == 1) {
+                                JLevel *lv = ensure_level(cur.id);
+                                if (!lv) { free(tag); return -1; }
+                                jlevel_free(lv); *lv = cur;
+                            } else { jlevel_free(&cur); }
+                            memset(&cur, 0, sizeof(cur));
+                            in_level = in_authors = in_tags = 0;
+                            child_elem[0] = '\0';
+                        }
+                        else if (strcmp(name, "authors")  == 0) { in_authors = 0; }
+                        else if (strcmp(name, "tags")     == 0) { in_tags    = 0; }
+                        else if (in_settings && strcmp(name, "s") == 0) {
+                            /* Empty element means NULL value */
+                            if (setting_key[0] && g_settings_count < MAX_SETTINGS) {
+                                g_settings[g_settings_count].key   = util_strdup(setting_key);
+                                g_settings[g_settings_count].value = NULL;
+                                ++g_settings_count;
+                            }
+                            setting_key[0] = '\0';
+                        }
+                        else if (in_level && !in_authors && !in_tags &&
+                                 strcmp(name, child_elem) == 0) {
+                            child_elem[0] = '\0';
+                        }
+                    } else {
+                        /* --- Opening (or self-closing) tag --- */
+                        /* Read the element name without destroying the full tag,
+                         * because attribute parsing below still needs it intact. */
+                        char *full = util_trim(tag);
+                        char name_buf[64];
+                        size_t name_len = 0;
+                        while (full[name_len] && !isspace((unsigned char)full[name_len])) name_len++;
+                        if (name_len >= sizeof(name_buf)) name_len = sizeof(name_buf) - 1;
+                        memcpy(name_buf, full, name_len);
+                        name_buf[name_len] = '\0';
+
+                        if      (strcmp(name_buf, "settings") == 0) { in_settings = 1; }
+                        else if (strcmp(name_buf, "levels")   == 0) { in_levels   = 1; }
+                        else if (strcmp(name_buf, "level")    == 0 && !sc) {
+                            char *av;
+                            jlevel_free(&cur); memset(&cur, 0, sizeof(cur));
+                            cur.id = xa_find(full, "id");
+                            if ((av = xa_find(full, "pop_version"))     != NULL) { cur.pop_version      = atoi(av); free(av); }
+                            if ((av = xa_find(full, "creation_year"))   != NULL) { cur.creation_year    = atoi(av); free(av); }
+                            if ((av = xa_find(full, "starting_minutes"))!= NULL) { cur.starting_minutes = atoi(av); free(av); }
+                            if ((av = xa_find(full, "altered_graphics"))!= NULL) { cur.altered_graphics = atoi(av); free(av); }
+                            if ((av = xa_find(full, "altered_audio"))   != NULL) { cur.altered_audio    = atoi(av); free(av); }
+                            if ((av = xa_find(full, "levels_changed"))  != NULL) { cur.levels_changed   = atoi(av); free(av); }
+                            if ((av = xa_find(full, "enjoyment_score")) != NULL) { cur.enjoyment_score  = atof(av); free(av); }
+                            if ((av = xa_find(full, "difficulty_score"))!= NULL) { cur.difficulty_score = atof(av); free(av); }
+                            if ((av = xa_find(full, "is_downloaded"))   != NULL) { cur.is_downloaded    = atoi(av); free(av); }
+                            if ((av = xa_find(full, "play_count"))      != NULL) { cur.play_count       = atoi(av); free(av); }
+                            in_level = 1; child_elem[0] = '\0';
+                        }
+                        else if (strcmp(name_buf, "authors")  == 0 && !sc) { in_authors = 1; }
+                        else if (strcmp(name_buf, "tags")     == 0 && !sc) { in_tags    = 1; }
+                        else if (in_level && in_authors && strcmp(name_buf, "author") == 0) {
+                            char *aid   = xa_find(full, "id");
+                            char *aname = xa_find(full, "name");
+                            char *atype = xa_find(full, "type");
+                            {   JAuthor *nb = (JAuthor *)realloc(cur.authors,
+                                    (size_t)(cur.authors_count + 1) * sizeof(JAuthor));
+                                if (nb) {
+                                    cur.authors = nb;
+                                    cur.authors[cur.authors_count].id   = aid   ? atoi(aid)   : 0;
+                                    cur.authors[cur.authors_count].name = aname ? aname : util_strdup("");
+                                    cur.authors[cur.authors_count].type = atype ? atoi(atype) : 0;
+                                    ++cur.authors_count;
+                                    aname = NULL; /* ownership transferred */
+                                }
+                            }
+                            free(aid); free(aname); free(atype);
+                        }
+                        else if (in_level && in_tags && strcmp(name_buf, "tag") == 0) {
+                            char *tid   = xa_find(full, "id");
+                            char *tname = xa_find(full, "name");
+                            {   JTag *nb = (JTag *)realloc(cur.tags,
+                                    (size_t)(cur.tags_count + 1) * sizeof(JTag));
+                                if (nb) {
+                                    cur.tags = nb;
+                                    cur.tags[cur.tags_count].id   = tid   ? atoi(tid)   : 0;
+                                    cur.tags[cur.tags_count].name = tname ? tname : util_strdup("");
+                                    ++cur.tags_count;
+                                    tname = NULL; /* ownership transferred */
+                                }
+                            }
+                            free(tid); free(tname);
+                        }
+                        else if (in_settings && strcmp(name_buf, "s") == 0) {
+                            char *k = xa_find(full, "key");
+                            if (k) {
+                                strncpy(setting_key, k, sizeof(setting_key) - 1);
+                                setting_key[sizeof(setting_key) - 1] = '\0';
+                                free(k);
+                            }
+                            if (sc && g_settings_count < MAX_SETTINGS) {
+                                /* Self-closing: record NULL value immediately */
+                                g_settings[g_settings_count].key   = util_strdup(setting_key);
+                                g_settings[g_settings_count].value = NULL;
+                                ++g_settings_count;
+                                setting_key[0] = '\0';
+                            }
+                        }
+                        else if (in_level && !in_authors && !in_tags && !sc) {
+                            strncpy(child_elem, name_buf, sizeof(child_elem) - 1);
+                            child_elem[sizeof(child_elem) - 1] = '\0';
+                        }
+                    }
+                }
+                free(tag);
+            }
+            cursor = gt + 1;
+        }
+    }
+    jlevel_free(&cur);
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * XML writer: buffer + escape helpers
+ * -------------------------------------------------------------------------*/
+typedef struct { char *buf; size_t used; size_t cap; } JBuf;
+
+static int jb_init(JBuf *b) {
+    b->buf  = (char *)malloc(4096);
+    b->used = 0;
+    b->cap  = b->buf ? 4096 : 0;
+    return b->buf ? 0 : -1;
+}
+
+static int jb_append(JBuf *b, const char *s, size_t n) {
+    if (b->used + n + 1 > b->cap) {
+        size_t nc = b->cap * 2;
+        char *nb;
+        while (nc < b->used + n + 1) nc *= 2;
+        nb = (char *)realloc(b->buf, nc);
+        if (!nb) return -1;
+        b->buf = nb; b->cap = nc;
+    }
+    memcpy(b->buf + b->used, s, n);
+    b->used += n;
+    b->buf[b->used] = '\0';
+    return 0;
+}
+
+static int jb_s(JBuf *b, const char *s) { return jb_append(b, s, strlen(s)); }
+
+/* Append XML-escaped text content (&amp; &lt; &gt;). */
+static int xb_text(JBuf *b, const char *s) {
+    char ch;
+    if (!s) return 0;
+    while ((ch = *s++) != '\0') {
+        if      (ch == '&') { if (jb_s(b, "&amp;") != 0) return -1; }
+        else if (ch == '<') { if (jb_s(b, "&lt;")  != 0) return -1; }
+        else if (ch == '>') { if (jb_s(b, "&gt;")  != 0) return -1; }
+        else                { if (jb_append(b, &ch, 1) != 0) return -1; }
     }
     return 0;
 }
 
-static int exec_sql(const char *sql) {
-    char *errmsg = NULL;
-    int rc = sqlite3_exec(g_db, sql, NULL, NULL, &errmsg);
-    if (rc != SQLITE_OK) {
-        fprintf(stderr, "SQLite error: %s\n", errmsg ? errmsg : "unknown");
-        sqlite3_free(errmsg);
-        return -1;
+/* Append XML-escaped attribute value (&amp; &lt; &quot; — value goes between ""). */
+static int xb_aval(JBuf *b, const char *s) {
+    char ch;
+    if (!s) return 0;
+    while ((ch = *s++) != '\0') {
+        if      (ch == '&') { if (jb_s(b, "&amp;")  != 0) return -1; }
+        else if (ch == '<') { if (jb_s(b, "&lt;")   != 0) return -1; }
+        else if (ch == '"') { if (jb_s(b, "&quot;") != 0) return -1; }
+        else                { if (jb_append(b, &ch, 1) != 0) return -1; }
     }
     return 0;
 }
+
+static int serialize_store(JBuf *b) {
+    int i, j;
+    char tmp[256];
+    if (jb_init(b) != 0) return -1;
+    if (jb_s(b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+               "<sdlpopmod_db schema_version=\"1\">\n"
+               "<settings>\n") != 0) return -1;
+    for (i = 0; i < g_settings_count; ++i) {
+        if (jb_s(b, "<s key=\"")                                           != 0 ||
+            xb_aval(b, g_settings[i].key)                                  != 0 ||
+            jb_s(b, "\">")                                                  != 0 ||
+            xb_text(b, g_settings[i].value ? g_settings[i].value : "")    != 0 ||
+            jb_s(b, "</s>\n")                                               != 0) return -1;
+    }
+    if (jb_s(b, "</settings>\n<levels>\n") != 0) return -1;
+
+    for (i = 0; i < g_levels_count; ++i) {
+        const JLevel *lv = &g_levels[i];
+
+        /* Opening <level> tag with all scalar attributes. */
+        if (jb_s(b, "<level id=\"") != 0 || xb_aval(b, lv->id ? lv->id : "") != 0) return -1;
+        snprintf(tmp, sizeof(tmp),
+                 "\" pop_version=\"%d\" creation_year=\"%d\""
+                 " starting_minutes=\"%d\""
+                 " altered_graphics=\"%d\" altered_audio=\"%d\""
+                 " levels_changed=\"%d\"",
+                 lv->pop_version, lv->creation_year, lv->starting_minutes,
+                 lv->altered_graphics, lv->altered_audio, lv->levels_changed);
+        if (jb_s(b, tmp) != 0) return -1;
+        snprintf(tmp, sizeof(tmp),
+                 " enjoyment_score=\"%.4f\" difficulty_score=\"%.4f\""
+                 " is_downloaded=\"%d\" play_count=\"%d\">\n",
+                 lv->enjoyment_score, lv->difficulty_score,
+                 lv->is_downloaded, lv->play_count);
+        if (jb_s(b, tmp) != 0) return -1;
+
+/* Mandatory string child element — always written, empty string if NULL. */
+#define WEL(tag, val) \
+        do { if (jb_s(b,"<" tag ">") || xb_text(b,(val)?(val):"") || jb_s(b,"</" tag ">\n")) return -1; } while(0)
+/* Optional string child element — omitted entirely when NULL. */
+#define WEL_OPT(tag, val) \
+        do { if ((val) && (jb_s(b,"<" tag ">") || xb_text(b,val) || jb_s(b,"</" tag ">\n"))) return -1; } while(0)
+
+        WEL    ("name",             lv->name);
+        WEL    ("description",      lv->description);
+        WEL    ("cheat_code",       lv->cheat_code);
+        WEL    ("s_executable_sdlpop", lv->s_executable_sdlpop);
+        WEL_OPT("xml_fetched_at",   lv->xml_fetched_at);
+        WEL_OPT("downloaded_at",    lv->downloaded_at);
+        WEL_OPT("extracted_path",   lv->extracted_path);
+        WEL_OPT("last_played_at",   lv->last_played_at);
+
+#undef WEL
+#undef WEL_OPT
+
+        if (jb_s(b, "<authors>\n") != 0) return -1;
+        for (j = 0; j < lv->authors_count; ++j) {
+            if (jb_s(b, "<author id=\"") != 0) return -1;
+            snprintf(tmp, sizeof(tmp), "%d", lv->authors[j].id);
+            if (jb_s(b, tmp) != 0 || jb_s(b, "\" name=\"") != 0 ||
+                xb_aval(b, lv->authors[j].name ? lv->authors[j].name : "") != 0 ||
+                jb_s(b, "\" type=\"") != 0) return -1;
+            snprintf(tmp, sizeof(tmp), "%d", lv->authors[j].type);
+            if (jb_s(b, tmp) != 0 || jb_s(b, "\"/>\n") != 0) return -1;
+        }
+        if (jb_s(b, "</authors>\n<tags>\n") != 0) return -1;
+        for (j = 0; j < lv->tags_count; ++j) {
+            if (jb_s(b, "<tag id=\"") != 0) return -1;
+            snprintf(tmp, sizeof(tmp), "%d", lv->tags[j].id);
+            if (jb_s(b, tmp) != 0 || jb_s(b, "\" name=\"") != 0 ||
+                xb_aval(b, lv->tags[j].name ? lv->tags[j].name : "") != 0 ||
+                jb_s(b, "\"/>\n") != 0) return -1;
+        }
+        if (jb_s(b, "</tags>\n</level>\n") != 0) return -1;
+    }
+    return jb_s(b, "</levels>\n</sdlpopmod_db>\n");
+}
+
+static int flush_store(void) {
+    JBuf b = {NULL, 0, 0};
+    char *tmp_path = NULL;
+    int rc = -1;
+    if (!g_store_path) return -1;
+    if (serialize_store(&b) != 0) goto done;
+    tmp_path = (char *)malloc(strlen(g_store_path) + 5);
+    if (!tmp_path) goto done;
+    snprintf(tmp_path, strlen(g_store_path) + 5, "%s.tmp", g_store_path);
+    if (util_write_file(tmp_path, b.buf, b.used) != 0) goto done;
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_path, g_store_path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(g_store_path);
+        if (!MoveFileA(tmp_path, g_store_path)) goto done; /* both moves failed */
+    }
+#else
+    if (rename(tmp_path, g_store_path) != 0) goto done;
+#endif
+    rc = 0;
+done:
+    free(b.buf); free(tmp_path); return rc;
+}
+
+/* -------------------------------------------------------------------------
+ * Public API
+ * -------------------------------------------------------------------------*/
 
 int db_open(const char *data_dir) {
-    char *db_path;
-    int rc;
-
-    if (g_db) {
-        return 0;
-    }
-    if (!data_dir) {
+    char *xml;
+    char *store_dir;
+    if (g_open) return 0;
+    lock_init();  /* safe: always called from main thread before threads start */
+    if (!data_dir) return -1;
+    if (util_mkdir_p(data_dir) != 0) return -1;
+    free(g_store_path);
+    g_store_path = util_path_join(data_dir, "levels/levels.xml");
+    if (!g_store_path) return -1;
+    store_dir = util_parent_dir(g_store_path);
+    if (!store_dir) return -1;
+    if (util_mkdir_p(store_dir) != 0) {
+        free(store_dir);
         return -1;
     }
-    if (util_mkdir_p(data_dir) != 0) {
-        return -1;
+    free(store_dir);
+    if (util_file_exists(g_store_path)) {
+        xml = util_read_file(g_store_path, NULL);
+        if (xml) { (void)parse_store(xml, strlen(xml)); free(xml); }
     }
-
-    db_path = util_path_join(data_dir, "sdlpopmod.db");
-    if (!db_path) {
-        return -1;
-    }
-
-    rc = sqlite3_open_v2(db_path, &g_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
-    free(db_path);
-    if (rc != SQLITE_OK) {
-        db_close();
-        return -1;
-    }
-
-    sqlite3_busy_timeout(g_db, 5000);
-
-    if (exec_sql("PRAGMA journal_mode=WAL;") != 0 ||
-        exec_sql("PRAGMA foreign_keys=ON;") != 0) {
-        db_close();
-        return -1;
-    }
+    g_open = 1;
     return 0;
 }
 
 void db_close(void) {
-    if (g_db) {
-        sqlite3_close(g_db);
-        g_db = NULL;
-    }
+    if (!g_open) return;
+    lock_acquire();
+    store_reset();
+    g_open = 0;
+    lock_release();
 }
 
-int db_migrate(void) {
-    return exec_sql(
-        "CREATE TABLE IF NOT EXISTS mods ("
-        "id TEXT PRIMARY KEY,"
-        "name TEXT NOT NULL,"
-        "pop_version INTEGER NOT NULL,"
-        "creation_year INTEGER,"
-        "description TEXT,"
-        "starting_minutes INTEGER,"
-        "cheat_code TEXT,"
-        "altered_graphics INTEGER DEFAULT 0,"
-        "altered_audio INTEGER DEFAULT 0,"
-        "levels_changed INTEGER DEFAULT 0,"
-        "n_screenshots INTEGER DEFAULT 0,"
-        "enjoyment_score REAL DEFAULT 0.0,"
-        "difficulty_score REAL DEFAULT 0.0,"
-        "s_executable_sdlpop TEXT,"
-        "is_downloaded INTEGER DEFAULT 0,"
-        "downloaded_at TEXT,"
-        "extracted_path TEXT,"
-        "play_count INTEGER DEFAULT 0,"
-        "last_played_at TEXT,"
-        "xml_fetched_at TEXT"
-        ");"
-        "CREATE TABLE IF NOT EXISTS authors ("
-        "mod_id TEXT NOT NULL REFERENCES mods(id) ON DELETE CASCADE,"
-        "author_id INTEGER NOT NULL,"
-        "author_name TEXT NOT NULL,"
-        "author_type INTEGER NOT NULL,"
-        "PRIMARY KEY (mod_id, author_id)"
-        ");"
-        "CREATE TABLE IF NOT EXISTS tags ("
-        "mod_id TEXT NOT NULL REFERENCES mods(id) ON DELETE CASCADE,"
-        "tag_id INTEGER NOT NULL,"
-        "tag_name TEXT NOT NULL,"
-        "PRIMARY KEY (mod_id, tag_id)"
-        ");"
-        "CREATE TABLE IF NOT EXISTS screenshots ("
-        "mod_id TEXT NOT NULL REFERENCES mods(id) ON DELETE CASCADE,"
-        "idx INTEGER NOT NULL,"
-        "local_path TEXT,"
-        "PRIMARY KEY (mod_id, idx)"
-        ");"
-        "CREATE TABLE IF NOT EXISTS saves ("
-        "mod_id TEXT NOT NULL REFERENCES mods(id) ON DELETE CASCADE,"
-        "slot_name TEXT NOT NULL,"
-        "backup_path TEXT NOT NULL,"
-        "updated_at TEXT,"
-        "PRIMARY KEY (mod_id, slot_name)"
-        ");"
-        "CREATE TABLE IF NOT EXISTS settings ("
-        "key TEXT PRIMARY KEY,"
-        "value TEXT"
-        ");"
-        "INSERT INTO settings(key, value)"
-        " SELECT 'schema_version', '1'"
-        " WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='schema_version');"
-        "DELETE FROM mods WHERE pop_version <> 1;");
-}
-
-static int bind_text(sqlite3_stmt *stmt, int index, const char *value) {
-    return sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT);
-}
-
-static char *column_strdup(sqlite3_stmt *stmt, int index) {
-    if (sqlite3_column_type(stmt, index) == SQLITE_NULL) {
-        return NULL;
-    }
-    return util_strdup((const char *)sqlite3_column_text(stmt, index));
-}
+int db_migrate(void) { return 0; /* no-op: XML store has no versioned schema */ }
 
 int db_upsert_mods(const ModMetadata *mods, int count, const char *xml_fetched_at) {
-    sqlite3_stmt *mod_stmt = NULL;
-    sqlite3_stmt *delete_authors = NULL;
-    sqlite3_stmt *author_stmt = NULL;
-    sqlite3_stmt *delete_tags = NULL;
-    sqlite3_stmt *tag_stmt = NULL;
-    sqlite3_stmt *delete_screenshots = NULL;
-    sqlite3_stmt *screenshot_stmt = NULL;
-    int i;
-    int j;
-    int rc = -1;
-
-    if (!g_db) {
-        return -1;
-    }
-
-    if (exec_sql("BEGIN IMMEDIATE TRANSACTION;") != 0) {
-        return -1;
-    }
-
-    if (sqlite3_prepare_v2(g_db,
-                           "INSERT INTO mods("
-                           "id,name,pop_version,creation_year,description,starting_minutes,cheat_code,"
-                           "altered_graphics,altered_audio,levels_changed,n_screenshots,enjoyment_score,"
-                           "difficulty_score,s_executable_sdlpop,xml_fetched_at)"
-                           " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                           " ON CONFLICT(id) DO UPDATE SET "
-                           "name=excluded.name,"
-                           "pop_version=excluded.pop_version,"
-                           "creation_year=excluded.creation_year,"
-                           "description=excluded.description,"
-                           "starting_minutes=excluded.starting_minutes,"
-                           "cheat_code=excluded.cheat_code,"
-                           "altered_graphics=excluded.altered_graphics,"
-                           "altered_audio=excluded.altered_audio,"
-                           "levels_changed=excluded.levels_changed,"
-                           "n_screenshots=excluded.n_screenshots,"
-                           "enjoyment_score=excluded.enjoyment_score,"
-                           "difficulty_score=excluded.difficulty_score,"
-                           "s_executable_sdlpop=excluded.s_executable_sdlpop,"
-                           "xml_fetched_at=excluded.xml_fetched_at;",
-                           -1, &mod_stmt, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db, "DELETE FROM authors WHERE mod_id=?;", -1, &delete_authors, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db,
-                           "INSERT INTO authors(mod_id,author_id,author_name,author_type) VALUES(?,?,?,?)"
-                           " ON CONFLICT(mod_id, author_id) DO UPDATE SET "
-                           "author_name=excluded.author_name, author_type=excluded.author_type;",
-                           -1, &author_stmt, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db, "DELETE FROM tags WHERE mod_id=?;", -1, &delete_tags, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db,
-                           "INSERT INTO tags(mod_id,tag_id,tag_name) VALUES(?,?,?)"
-                           " ON CONFLICT(mod_id, tag_id) DO UPDATE SET tag_name=excluded.tag_name;",
-                           -1, &tag_stmt, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db, "DELETE FROM screenshots WHERE mod_id=?;", -1, &delete_screenshots, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(g_db, "INSERT INTO screenshots(mod_id,idx,local_path) VALUES(?,?,NULL);", -1, &screenshot_stmt, NULL) != SQLITE_OK) {
-        goto cleanup;
-    }
-
+    int i, j;
+    if (!g_open || !mods) return -1;
+    lock_acquire();
     for (i = 0; i < count; ++i) {
-        const ModMetadata *mod = &mods[i];
-        if (mod->pop_version != 1) {
-            continue;
-        }
-        sqlite3_reset(mod_stmt);
-        sqlite3_clear_bindings(mod_stmt);
-        bind_text(mod_stmt, 1, mod->id);
-        bind_text(mod_stmt, 2, mod->name ? mod->name : "");
-        sqlite3_bind_int(mod_stmt, 3, mod->pop_version);
-        sqlite3_bind_int(mod_stmt, 4, mod->creation_year);
-        bind_text(mod_stmt, 5, mod->description ? mod->description : "");
-        sqlite3_bind_int(mod_stmt, 6, mod->starting_minutes);
-        bind_text(mod_stmt, 7, mod->cheat_code ? mod->cheat_code : "");
-        sqlite3_bind_int(mod_stmt, 8, mod->altered_graphics);
-        sqlite3_bind_int(mod_stmt, 9, mod->altered_audio);
-        sqlite3_bind_int(mod_stmt, 10, mod->levels_changed);
-        sqlite3_bind_int(mod_stmt, 11, mod->n_screenshots);
-        sqlite3_bind_double(mod_stmt, 12, mod->enjoyment_score);
-        sqlite3_bind_double(mod_stmt, 13, mod->difficulty_score);
-        bind_text(mod_stmt, 14, mod->s_executable_sdlpop ? mod->s_executable_sdlpop : "");
-        bind_text(mod_stmt, 15, xml_fetched_at ? xml_fetched_at : "");
-        if (step_done(mod_stmt) != 0) {
-            goto cleanup;
-        }
+        const ModMetadata *m = &mods[i];
+        JLevel *lv;
+        if (!m->id || m->pop_version != 1) continue;
+        lv = ensure_level(m->id);
+        if (!lv) { lock_release(); return -1; }
+        /* Preserve local state (is_downloaded, play_count, …).
+         * Overwrite catalog fields from the XML. */
+        free(lv->name);               lv->name = util_strdup(m->name ? m->name : "");
+        lv->pop_version   = m->pop_version;
+        lv->creation_year = m->creation_year;
+        free(lv->description);        lv->description = util_strdup(m->description ? m->description : "");
+        lv->starting_minutes = m->starting_minutes;
+        free(lv->cheat_code);         lv->cheat_code = util_strdup(m->cheat_code ? m->cheat_code : "");
+        lv->altered_graphics = m->altered_graphics;
+        lv->altered_audio    = m->altered_audio;
+        lv->levels_changed   = m->levels_changed;
+        lv->enjoyment_score  = m->enjoyment_score;
+        lv->difficulty_score = m->difficulty_score;
+        free(lv->s_executable_sdlpop);
+        lv->s_executable_sdlpop = util_strdup(m->s_executable_sdlpop ? m->s_executable_sdlpop : "");
+        free(lv->xml_fetched_at);
+        lv->xml_fetched_at = util_strdup(xml_fetched_at ? xml_fetched_at : "");
 
-        sqlite3_reset(delete_authors);
-        sqlite3_clear_bindings(delete_authors);
-        bind_text(delete_authors, 1, mod->id);
-        if (step_done(delete_authors) != 0) {
-            goto cleanup;
-        }
-
-        for (j = 0; j < mod->authors_count; ++j) {
-            sqlite3_reset(author_stmt);
-            sqlite3_clear_bindings(author_stmt);
-            bind_text(author_stmt, 1, mod->id);
-            sqlite3_bind_int(author_stmt, 2, mod->authors[j].author_id);
-            bind_text(author_stmt, 3, mod->authors[j].author_name ? mod->authors[j].author_name : "");
-            sqlite3_bind_int(author_stmt, 4, mod->authors[j].author_type);
-            if (step_done(author_stmt) != 0) {
-                goto cleanup;
+        jauthors_free(lv->authors, lv->authors_count);
+        lv->authors = NULL; lv->authors_count = 0;
+        if (m->authors_count > 0) {
+            lv->authors = (JAuthor *)malloc((size_t)m->authors_count * sizeof(JAuthor));
+            if (lv->authors) {
+                for (j = 0; j < m->authors_count; ++j) {
+                    lv->authors[j].id   = m->authors[j].author_id;
+                    lv->authors[j].name = util_strdup(m->authors[j].author_name ? m->authors[j].author_name : "");
+                    lv->authors[j].type = m->authors[j].author_type;
+                }
+                lv->authors_count = m->authors_count;
             }
         }
-
-        sqlite3_reset(delete_tags);
-        sqlite3_clear_bindings(delete_tags);
-        bind_text(delete_tags, 1, mod->id);
-        if (step_done(delete_tags) != 0) {
-            goto cleanup;
-        }
-
-        for (j = 0; j < mod->tags_count; ++j) {
-            sqlite3_reset(tag_stmt);
-            sqlite3_clear_bindings(tag_stmt);
-            bind_text(tag_stmt, 1, mod->id);
-            sqlite3_bind_int(tag_stmt, 2, mod->tags[j].tag_id);
-            bind_text(tag_stmt, 3, mod->tags[j].tag_name ? mod->tags[j].tag_name : "");
-            if (step_done(tag_stmt) != 0) {
-                goto cleanup;
-            }
-        }
-
-        sqlite3_reset(delete_screenshots);
-        sqlite3_clear_bindings(delete_screenshots);
-        bind_text(delete_screenshots, 1, mod->id);
-        if (step_done(delete_screenshots) != 0) {
-            goto cleanup;
-        }
-
-        for (j = 1; j <= mod->n_screenshots; ++j) {
-            sqlite3_reset(screenshot_stmt);
-            sqlite3_clear_bindings(screenshot_stmt);
-            bind_text(screenshot_stmt, 1, mod->id);
-            sqlite3_bind_int(screenshot_stmt, 2, j);
-            if (step_done(screenshot_stmt) != 0) {
-                goto cleanup;
+        jtags_free(lv->tags, lv->tags_count);
+        lv->tags = NULL; lv->tags_count = 0;
+        if (m->tags_count > 0) {
+            lv->tags = (JTag *)malloc((size_t)m->tags_count * sizeof(JTag));
+            if (lv->tags) {
+                for (j = 0; j < m->tags_count; ++j) {
+                    lv->tags[j].id   = m->tags[j].tag_id;
+                    lv->tags[j].name = util_strdup(m->tags[j].tag_name ? m->tags[j].tag_name : "");
+                }
+                lv->tags_count = m->tags_count;
             }
         }
     }
-
-    if (exec_sql("COMMIT;") != 0) {
-        goto cleanup;
+    if (flush_store() != 0) {
+        lock_release();
+        return -1;
     }
-    rc = 0;
-
-cleanup:
-    if (rc != 0) {
-        exec_sql("ROLLBACK;");
-    }
-    sqlite3_finalize(mod_stmt);
-    sqlite3_finalize(delete_authors);
-    sqlite3_finalize(author_stmt);
-    sqlite3_finalize(delete_tags);
-    sqlite3_finalize(tag_stmt);
-    sqlite3_finalize(delete_screenshots);
-    sqlite3_finalize(screenshot_stmt);
-    return rc;
+    lock_release();
+    return 0;
 }
 
 int db_set_setting(const char *key, const char *value) {
-    sqlite3_stmt *stmt;
-    int rc;
-    if (!g_db) {
-        return -1;
+    int i;
+    if (!g_open || !key) return -1;
+    lock_acquire();
+    for (i = 0; i < g_settings_count; ++i) {
+        if (strcmp(g_settings[i].key, key) == 0) {
+            free(g_settings[i].value);
+            g_settings[i].value = value ? util_strdup(value) : NULL;
+            if (flush_store() != 0) {
+                lock_release();
+                return -1;
+            }
+            lock_release();
+            return 0;
+        }
     }
-    rc = sqlite3_prepare_v2(g_db, "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;", -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        return -1;
+    if (g_settings_count < MAX_SETTINGS) {
+        g_settings[g_settings_count].key   = util_strdup(key);
+        g_settings[g_settings_count].value = value ? util_strdup(value) : NULL;
+        ++g_settings_count;
+        if (flush_store() != 0) {
+            lock_release();
+            return -1;
+        }
+        lock_release();
+        return 0;
     }
-    bind_text(stmt, 1, key);
-    if (value) {
-        bind_text(stmt, 2, value);
-    } else {
-        sqlite3_bind_null(stmt, 2);
-    }
-    rc = step_done(stmt);
-    sqlite3_finalize(stmt);
-    return rc;
+    lock_release();
+    return -1;
 }
 
 char *db_get_setting(const char *key) {
-    sqlite3_stmt *stmt;
-    char *value = NULL;
-    if (!g_db) {
-        return NULL;
+    int i; char *val = NULL;
+    if (!g_open || !key) return NULL;
+    lock_acquire();
+    for (i = 0; i < g_settings_count; ++i) {
+        if (strcmp(g_settings[i].key, key) == 0) {
+            val = g_settings[i].value ? util_strdup(g_settings[i].value) : NULL;
+            break;
+        }
     }
-    if (sqlite3_prepare_v2(g_db, "SELECT value FROM settings WHERE key=?;", -1, &stmt, NULL) != SQLITE_OK) {
-        return NULL;
-    }
-    bind_text(stmt, 1, key);
-    if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
-        value = util_strdup((const char *)sqlite3_column_text(stmt, 0));
-    }
-    sqlite3_finalize(stmt);
-    return value;
+    lock_release();
+    return val;
 }
 
 int db_get_mod(const char *mod_id, ModMetadata *out_mod) {
-    sqlite3_stmt *stmt;
-    if (!g_db || !mod_id || !out_mod) {
-        return -1;
-    }
+    int i; const JLevel *lv;
+    if (!g_open || !mod_id || !out_mod) return -1;
+    lock_acquire();
+    lv = find_level(mod_id);
+    if (!lv) { lock_release(); return -1; }
     memset(out_mod, 0, sizeof(*out_mod));
-    if (sqlite3_prepare_v2(g_db,
-                           "SELECT id,name,pop_version,creation_year,description,starting_minutes,cheat_code,"
-                           "altered_graphics,altered_audio,levels_changed,n_screenshots,enjoyment_score,"
-                           "difficulty_score,s_executable_sdlpop FROM mods WHERE id=?;",
-                           -1, &stmt, NULL) != SQLITE_OK) {
-        return -1;
+    out_mod->id                  = util_strdup(lv->id);
+    out_mod->name                = util_strdup(lv->name ? lv->name : "");
+    out_mod->pop_version         = lv->pop_version;
+    out_mod->creation_year       = lv->creation_year;
+    out_mod->description         = util_strdup(lv->description ? lv->description : "");
+    out_mod->starting_minutes    = lv->starting_minutes;
+    out_mod->cheat_code          = util_strdup(lv->cheat_code ? lv->cheat_code : "");
+    out_mod->altered_graphics    = lv->altered_graphics;
+    out_mod->altered_audio       = lv->altered_audio;
+    out_mod->levels_changed      = lv->levels_changed;
+    out_mod->enjoyment_score     = lv->enjoyment_score;
+    out_mod->difficulty_score    = lv->difficulty_score;
+    out_mod->s_executable_sdlpop = util_strdup(lv->s_executable_sdlpop ? lv->s_executable_sdlpop : "");
+    out_mod->authors_count = lv->authors_count;
+    if (lv->authors_count > 0) {
+        out_mod->authors = (ModAuthor *)calloc((size_t)lv->authors_count, sizeof(ModAuthor));
+        if (out_mod->authors) {
+            for (i = 0; i < lv->authors_count; ++i) {
+                out_mod->authors[i].author_id   = lv->authors[i].id;
+                out_mod->authors[i].author_name = util_strdup(lv->authors[i].name ? lv->authors[i].name : "");
+                out_mod->authors[i].author_type = lv->authors[i].type;
+            }
+        }
     }
-    bind_text(stmt, 1, mod_id);
-    if (sqlite3_step(stmt) != SQLITE_ROW) {
-        sqlite3_finalize(stmt);
-        return -1;
+    out_mod->tags_count = lv->tags_count;
+    if (lv->tags_count > 0) {
+        out_mod->tags = (ModTag *)calloc((size_t)lv->tags_count, sizeof(ModTag));
+        if (out_mod->tags) {
+            for (i = 0; i < lv->tags_count; ++i) {
+                out_mod->tags[i].tag_id   = lv->tags[i].id;
+                out_mod->tags[i].tag_name = util_strdup(lv->tags[i].name ? lv->tags[i].name : "");
+            }
+        }
     }
-    out_mod->id = column_strdup(stmt, 0);
-    out_mod->name = column_strdup(stmt, 1);
-    out_mod->pop_version = sqlite3_column_int(stmt, 2);
-    out_mod->creation_year = sqlite3_column_int(stmt, 3);
-    out_mod->description = column_strdup(stmt, 4);
-    out_mod->starting_minutes = sqlite3_column_int(stmt, 5);
-    out_mod->cheat_code = column_strdup(stmt, 6);
-    out_mod->altered_graphics = sqlite3_column_int(stmt, 7);
-    out_mod->altered_audio = sqlite3_column_int(stmt, 8);
-    out_mod->levels_changed = sqlite3_column_int(stmt, 9);
-    out_mod->n_screenshots = sqlite3_column_int(stmt, 10);
-    out_mod->enjoyment_score = sqlite3_column_double(stmt, 11);
-    out_mod->difficulty_score = sqlite3_column_double(stmt, 12);
-    out_mod->s_executable_sdlpop = column_strdup(stmt, 13);
-    sqlite3_finalize(stmt);
+    lock_release();
     return out_mod->id ? 0 : -1;
 }
 
 int db_get_mod_count(void) {
-    sqlite3_stmt *stmt;
-    int count = -1;
-    if (!g_db) {
-        return -1;
+    int c;
+    if (!g_open) return -1;
+    lock_acquire(); c = g_levels_count; lock_release();
+    return c;
+}
+
+/* Build a comma-separated author string, skipping empty / placeholder "?" names. */
+static char *build_authors_string(const JLevel *lv) {
+    char *buf = NULL; size_t cap = 64, used = 0; int j, first = 1;
+    buf = (char *)malloc(cap); if (!buf) return NULL; buf[0] = '\0';
+    for (j = 0; j < lv->authors_count; ++j) {
+        const char *n = lv->authors[j].name; size_t nlen;
+        const char *t; char *nb;
+        if (!n || !*n) continue;
+        /* skip pure-whitespace or pure-"?" names */
+        t = n; while (*t == '?' || (unsigned char)*t <= ' ') t++;
+        if (*t == '\0') continue;
+        nlen = strlen(n);
+        if (!first) {
+            if (used + 2 + nlen + 1 >= cap) {
+                nb = (char *)realloc(buf, cap * 2 + nlen + 4);
+                if (!nb) { free(buf); return NULL; } buf = nb; cap = cap * 2 + nlen + 4;
+            }
+            buf[used++] = ','; buf[used++] = ' ';
+        }
+        if (used + nlen + 1 >= cap) {
+            nb = (char *)realloc(buf, cap * 2 + nlen + 4);
+            if (!nb) { free(buf); return NULL; } buf = nb; cap = cap * 2 + nlen + 4;
+        }
+        memcpy(buf + used, n, nlen); used += nlen; buf[used] = '\0'; first = 0;
     }
-    if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM mods;", -1, &stmt, NULL) != SQLITE_OK) {
-        return -1;
+    return buf;
+}
+
+static char *build_tags_string(const JLevel *lv) {
+    char *buf = NULL; size_t cap = 64, used = 0; int j, first = 1;
+    buf = (char *)malloc(cap); if (!buf) return NULL; buf[0] = '\0';
+    for (j = 0; j < lv->tags_count; ++j) {
+        const char *n = lv->tags[j].name; size_t nlen; char *nb;
+        if (!n || !*n) continue;
+        nlen = strlen(n);
+        if (!first) {
+            if (used + 2 + nlen + 1 >= cap) {
+                nb = (char *)realloc(buf, cap * 2 + nlen + 4);
+                if (!nb) { free(buf); return NULL; } buf = nb; cap = cap * 2 + nlen + 4;
+            }
+            buf[used++] = ','; buf[used++] = ' ';
+        }
+        if (used + nlen + 1 >= cap) {
+            nb = (char *)realloc(buf, cap * 2 + nlen + 4);
+            if (!nb) { free(buf); return NULL; } buf = nb; cap = cap * 2 + nlen + 4;
+        }
+        memcpy(buf + used, n, nlen); used += nlen; buf[used] = '\0'; first = 0;
     }
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        count = sqlite3_column_int(stmt, 0);
+    return buf;
+}
+
+/* Case-insensitive substring match. */
+static int str_icontains(const char *hay, const char *needle) {
+    size_t nlen; const char *h;
+    if (!hay || !needle || !*needle) return 1;
+    nlen = strlen(needle); h = hay;
+    while (*h) {
+        size_t i = 0;
+        while (i < nlen && tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nlen) return 1;
+        ++h;
     }
-    sqlite3_finalize(stmt);
-    return count;
+    return 0;
+}
+
+/* Snapshot copy for sort (shallow: string pointers borrow from g_levels). */
+static DbModSort g_sort_for_cmp;
+
+static int level_cmp(const void *a, const void *b) {
+    const JLevel *la = (const JLevel *)a;
+    const JLevel *lb = (const JLevel *)b;
+    switch (g_sort_for_cmp) {
+        case DB_MOD_SORT_YEAR:
+            if (lb->creation_year != la->creation_year) return lb->creation_year - la->creation_year;
+            break;
+        case DB_MOD_SORT_ENJOYMENT: {
+            double d = lb->enjoyment_score - la->enjoyment_score;
+            if (d != 0.0) return d > 0.0 ? 1 : -1;
+            break;
+        }
+        case DB_MOD_SORT_PLAY_COUNT:
+            if (lb->play_count != la->play_count) return lb->play_count - la->play_count;
+            break;
+        case DB_MOD_SORT_LAST_PLAYED: {
+            const char *pa = la->last_played_at ? la->last_played_at : "";
+            const char *pb = lb->last_played_at ? lb->last_played_at : "";
+            int c = strcmp(pb, pa);
+            if (c != 0) return c;
+            break;
+        }
+        default: break;
+    }
+    /* Secondary / primary: name ascending, case-insensitive */
+    { const char *na = la->name ? la->name : ""; const char *nb = lb->name ? lb->name : "";
+      int i = 0;
+      while (na[i] && nb[i]) {
+          int ca = tolower((unsigned char)na[i]); int cb = tolower((unsigned char)nb[i]);
+          if (ca != cb) return ca - cb; ++i;
+      }
+      return (unsigned char)na[i] - (unsigned char)nb[i]; }
 }
 
 int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *out_count) {
-    const char *order_by = "m.name COLLATE NOCASE ASC";
-    const char *search_value = "";
-    char *search_like = NULL;
-    sqlite3_stmt *stmt = NULL;
+    int i;
     DbModBrowseEntry *entries = NULL;
-    int count = 0;
-    int capacity = 0;
+    int count = 0, capacity = 0;
+    JLevel *snapshot = NULL;
+    int snap_count = 0;
 
-    if (!g_db || !query || !out_entries || !out_count) {
-        return -1;
+    if (!g_open || !query || !out_entries || !out_count) return -1;
+
+    lock_acquire();
+    if (g_levels_count > 0) {
+        snapshot = (JLevel *)malloc((size_t)g_levels_count * sizeof(JLevel));
+        if (!snapshot) { lock_release(); return -1; }
+        memcpy(snapshot, g_levels, (size_t)g_levels_count * sizeof(JLevel));
+        snap_count = g_levels_count;
+    }
+    lock_release();
+
+    if (snap_count > 0) {
+        g_sort_for_cmp = query->sort;
+        qsort(snapshot, (size_t)snap_count, sizeof(JLevel), level_cmp);
     }
 
-    switch (query->sort) {
-        case DB_MOD_SORT_YEAR:
-            order_by = "m.creation_year DESC, m.name COLLATE NOCASE ASC";
-            break;
-        case DB_MOD_SORT_ENJOYMENT:
-            order_by = "m.enjoyment_score DESC, m.name COLLATE NOCASE ASC";
-            break;
-        case DB_MOD_SORT_PLAY_COUNT:
-            order_by = "m.play_count DESC, m.name COLLATE NOCASE ASC";
-            break;
-        case DB_MOD_SORT_LAST_PLAYED:
-            order_by = "m.last_played_at DESC, m.name COLLATE NOCASE ASC";
-            break;
-        case DB_MOD_SORT_NAME:
-        default:
-            break;
-    }
-
-    if (query->search && *query->search) {
-        size_t len = strlen(query->search);
-        search_like = (char *)malloc(len + 3);
-        if (!search_like) {
-            return -1;
-        }
-        search_like[0] = '%';
-        memcpy(search_like + 1, query->search, len);
-        search_like[len + 1] = '%';
-        search_like[len + 2] = '\0';
-        search_value = search_like;
-    }
-
-    {
-        char sql[2048];
-        snprintf(sql, sizeof(sql),
-                 "SELECT m.id, m.name, COALESCE(m.description,''), "
-                 "COALESCE((SELECT GROUP_CONCAT(author_name, ', ') FROM authors a WHERE a.mod_id = m.id), ''), "
-                 "COALESCE((SELECT GROUP_CONCAT(tag_name, ', ') FROM tags t WHERE t.mod_id = m.id), ''), "
-                 "COALESCE((SELECT local_path FROM screenshots s WHERE s.mod_id = m.id AND s.idx = 1), ''), "
-                 "COALESCE(m.extracted_path, ''), COALESCE(m.last_played_at, ''), "
-                 "m.pop_version, m.creation_year, m.levels_changed, m.altered_graphics, m.altered_audio, "
-                 "m.n_screenshots, m.is_downloaded, m.play_count, m.enjoyment_score, m.difficulty_score "
-                 "FROM mods m "
-                 "WHERE (? = '' OR m.name LIKE ? COLLATE NOCASE OR m.description LIKE ? COLLATE NOCASE "
-                 "OR EXISTS (SELECT 1 FROM authors a WHERE a.mod_id = m.id AND a.author_name LIKE ? COLLATE NOCASE) "
-                 "OR EXISTS (SELECT 1 FROM tags t WHERE t.mod_id = m.id AND t.tag_name LIKE ? COLLATE NOCASE)) "
-                 "AND (? = 0 OR m.is_downloaded = 2) "
-                 "ORDER BY %s;",
-                 order_by);
-        if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-            free(search_like);
-            return -1;
-        }
-    }
-
-    bind_text(stmt, 1, search_value);
-    bind_text(stmt, 2, search_value);
-    bind_text(stmt, 3, search_value);
-    bind_text(stmt, 4, search_value);
-    bind_text(stmt, 5, search_value);
-    sqlite3_bind_int(stmt, 6, query->downloaded_only ? 1 : 0);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        DbModBrowseEntry *next_entries;
+    for (i = 0; i < snap_count; ++i) {
+        const JLevel *lv = &snapshot[i];
         DbModBrowseEntry *entry;
-        if (count == capacity) {
-            capacity = capacity == 0 ? 32 : capacity * 2;
-            next_entries = (DbModBrowseEntry *)realloc(entries, (size_t)capacity * sizeof(*entries));
-            if (!next_entries) {
-                sqlite3_finalize(stmt);
-                db_free_browse_entries(entries, count);
-                free(search_like);
-                return -1;
-            }
-            entries = next_entries;
+        char *authors_str, *tags_str;
+        int j;
+
+        if (query->downloaded_only && lv->is_downloaded != 2) continue;
+
+        if (query->search && *query->search) {
+            int found = 0;
+            if (str_icontains(lv->name, query->search)) found = 1;
+            if (!found && str_icontains(lv->description, query->search)) found = 1;
+            if (!found) for (j = 0; j < lv->authors_count && !found; ++j)
+                if (str_icontains(lv->authors[j].name, query->search)) found = 1;
+            if (!found) for (j = 0; j < lv->tags_count && !found; ++j)
+                if (str_icontains(lv->tags[j].name, query->search)) found = 1;
+            if (!found) continue;
         }
+
+        if (count == capacity) {
+            int nc = capacity == 0 ? 32 : capacity * 2;
+            DbModBrowseEntry *ne = (DbModBrowseEntry *)realloc(entries, (size_t)nc * sizeof(*ne));
+            if (!ne) { db_free_browse_entries(entries, count); free(snapshot); return -1; }
+            entries = ne; capacity = nc;
+        }
+
+        authors_str = build_authors_string(lv);
+        tags_str    = build_tags_string(lv);
 
         entry = &entries[count];
         memset(entry, 0, sizeof(*entry));
-        entry->id = column_strdup(stmt, 0);
-        entry->name = column_strdup(stmt, 1);
-        entry->description = column_strdup(stmt, 2);
-        entry->authors = column_strdup(stmt, 3);
-        entry->tags = column_strdup(stmt, 4);
-        entry->screenshot_path = column_strdup(stmt, 5);
-        entry->extracted_path = column_strdup(stmt, 6);
-        entry->last_played_at = column_strdup(stmt, 7);
-        entry->pop_version = sqlite3_column_int(stmt, 8);
-        entry->creation_year = sqlite3_column_int(stmt, 9);
-        entry->levels_changed = sqlite3_column_int(stmt, 10);
-        entry->altered_graphics = sqlite3_column_int(stmt, 11);
-        entry->altered_audio = sqlite3_column_int(stmt, 12);
-        entry->n_screenshots = sqlite3_column_int(stmt, 13);
-        entry->is_downloaded = sqlite3_column_int(stmt, 14);
-        entry->play_count = sqlite3_column_int(stmt, 15);
-        entry->enjoyment_score = sqlite3_column_double(stmt, 16);
-        entry->difficulty_score = sqlite3_column_double(stmt, 17);
+        entry->id               = util_strdup(lv->id);
+        entry->name             = util_strdup(lv->name ? lv->name : "");
+        entry->description      = util_strdup(lv->description ? lv->description : "");
+        entry->authors          = authors_str ? authors_str : util_strdup("");
+        entry->tags             = tags_str    ? tags_str    : util_strdup("");
+        entry->extracted_path   = util_strdup(lv->extracted_path ? lv->extracted_path : "");
+        entry->last_played_at   = util_strdup(lv->last_played_at ? lv->last_played_at : "");
+        entry->pop_version      = lv->pop_version;
+        entry->creation_year    = lv->creation_year;
+        entry->levels_changed   = lv->levels_changed;
+        entry->altered_graphics = lv->altered_graphics;
+        entry->altered_audio    = lv->altered_audio;
+        entry->is_downloaded    = lv->is_downloaded;
+        entry->play_count       = lv->play_count;
+        entry->enjoyment_score  = lv->enjoyment_score;
+        entry->difficulty_score = lv->difficulty_score;
         ++count;
     }
 
-    sqlite3_finalize(stmt);
-    free(search_like);
+    free(snapshot);
     *out_entries = entries;
-    *out_count = count;
+    *out_count   = count;
     return 0;
 }
 
 void db_free_browse_entries(DbModBrowseEntry *entries, int count) {
     int i;
-    if (!entries) {
-        return;
-    }
+    if (!entries) return;
     for (i = 0; i < count; ++i) {
-        free(entries[i].id);
-        free(entries[i].name);
-        free(entries[i].description);
-        free(entries[i].authors);
-        free(entries[i].tags);
-        free(entries[i].screenshot_path);
+        free(entries[i].id);   free(entries[i].name);  free(entries[i].description);
+        free(entries[i].authors); free(entries[i].tags);
         free(entries[i].extracted_path);
         free(entries[i].last_played_at);
     }
     free(entries);
 }
 
-int db_mark_downloaded(const char *mod_id, int is_downloaded, const char *downloaded_at, const char *extracted_path) {
-    sqlite3_stmt *stmt;
-    int rc;
-    if (!g_db) {
+int db_mark_downloaded(const char *mod_id, int is_downloaded,
+                       const char *downloaded_at, const char *extracted_path) {
+    JLevel *lv;
+    if (!g_open || !mod_id) return -1;
+    lock_acquire();
+    lv = find_level(mod_id);
+    if (!lv) { lock_release(); return -1; }
+    lv->is_downloaded = is_downloaded;
+    free(lv->downloaded_at);
+    free(lv->extracted_path);
+    lv->downloaded_at  = downloaded_at  ? util_strdup(downloaded_at)  : NULL;
+    lv->extracted_path = extracted_path ? util_strdup(extracted_path) : NULL;
+    if (flush_store() != 0) {
+        lock_release();
         return -1;
     }
-    rc = sqlite3_prepare_v2(g_db, "UPDATE mods SET is_downloaded=?, downloaded_at=?, extracted_path=? WHERE id=?;", -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        return -1;
-    }
-    sqlite3_bind_int(stmt, 1, is_downloaded);
-    if (downloaded_at) {
-        bind_text(stmt, 2, downloaded_at);
-    } else {
-        sqlite3_bind_null(stmt, 2);
-    }
-    if (extracted_path) {
-        bind_text(stmt, 3, extracted_path);
-    } else {
-        sqlite3_bind_null(stmt, 3);
-    }
-    bind_text(stmt, 4, mod_id);
-    rc = step_done(stmt);
-    sqlite3_finalize(stmt);
-    return rc;
-}
-
-int db_set_screenshot_path(const char *mod_id, int idx, const char *local_path) {
-    sqlite3_stmt *stmt;
-    int rc;
-    if (!g_db) {
-        return -1;
-    }
-    rc = sqlite3_prepare_v2(g_db, "UPDATE screenshots SET local_path=? WHERE mod_id=? AND idx=?;", -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        return -1;
-    }
-    bind_text(stmt, 1, local_path);
-    bind_text(stmt, 2, mod_id);
-    sqlite3_bind_int(stmt, 3, idx);
-    rc = step_done(stmt);
-    sqlite3_finalize(stmt);
-    return rc;
+    lock_release();
+    return 0;
 }
 
 int db_record_mod_played(const char *mod_id, const char *played_at) {
-    sqlite3_stmt *stmt;
-    int rc;
-    if (!g_db || !mod_id) {
+    JLevel *lv;
+    if (!g_open || !mod_id) return -1;
+    lock_acquire();
+    lv = find_level(mod_id);
+    if (!lv) { lock_release(); return -1; }
+    lv->play_count++;
+    free(lv->last_played_at);
+    lv->last_played_at = played_at ? util_strdup(played_at) : NULL;
+    if (flush_store() != 0) {
+        lock_release();
         return -1;
     }
-    rc = sqlite3_prepare_v2(g_db,
-                            "UPDATE mods SET play_count = play_count + 1, last_played_at = ? WHERE id = ?;",
-                            -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        return -1;
+    lock_release();
+    return 0;
+}
+
+int db_query_pending_download_ids(char ***out_ids, int *out_count) {
+    int i, count = 0, capacity = 16;
+    char **ids;
+    if (!g_open || !out_ids || !out_count) return -1;
+    ids = (char **)malloc((size_t)capacity * sizeof(char *));
+    if (!ids) return -1;
+    lock_acquire();
+    for (i = 0; i < g_levels_count; ++i) {
+        char **nb;
+        if (g_levels[i].is_downloaded == 2) continue;
+        if (count == capacity) {
+            nb = (char **)realloc(ids, (size_t)(capacity * 2) * sizeof(char *));
+            if (!nb) {
+                int k; for (k=0;k<count;++k) free(ids[k]); free(ids);
+                lock_release(); return -1;
+            }
+            ids = nb; capacity *= 2;
+        }
+        ids[count++] = util_strdup(g_levels[i].id);
     }
-    if (played_at) {
-        bind_text(stmt, 1, played_at);
-    } else {
-        sqlite3_bind_null(stmt, 1);
+    lock_release();
+    /* Sort oldest-first: creation_year ASC, then id ASC. Simple bubble sort for typical
+     * counts; this runs after lock release so g_levels may change but the
+     * IDs are already copied. */
+    { int a, b;
+      for (a = 0; a < count - 1; ++a) {
+          for (b = a + 1; b < count; ++b) {
+              const JLevel *la, *lb; int swap = 0;
+              lock_acquire();
+              la = find_level(ids[a]); lb = find_level(ids[b]);
+              if (la && lb) {
+                  if (la->creation_year > lb->creation_year) swap = 1;
+                  else if (la->creation_year == lb->creation_year && strcmp(ids[a], ids[b]) > 0) swap = 1;
+              }
+              lock_release();
+              if (swap) { char *tmp = ids[a]; ids[a] = ids[b]; ids[b] = tmp; }
+          }
+      }
     }
-    bind_text(stmt, 2, mod_id);
-    rc = step_done(stmt);
-    sqlite3_finalize(stmt);
-    return rc;
+    *out_ids   = ids;
+    *out_count = count;
+    return 0;
 }

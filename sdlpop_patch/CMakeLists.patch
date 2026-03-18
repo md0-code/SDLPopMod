@@ -1,34 +1,143 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index ee8da73..86e0e2a 100644
+index ee8da73..4af1126 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -53,6 +53,15 @@ if (WIN32)
-     link_directories(${SDL2}/${SDL2_ARCH}/lib)
+@@ -1,9 +1,18 @@
+-cmake_minimum_required(VERSION 2.8)
+-project(SDLPoP)
++cmake_minimum_required(VERSION 3.16)
++project(SDLPoP C)
+ 
+-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -std=c99")
++set(CMAKE_C_STANDARD 11)
++set(CMAKE_C_STANDARD_REQUIRED ON)
++set(CMAKE_C_EXTENSIONS OFF)
++set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
+ 
+-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=implicit-function-declaration")
++if (MSVC)
++    add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
++    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /W3")
++else()
++    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall")
++    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=implicit-function-declaration")
++endif()
+ 
+ # have CMake output binaries to the directory that contains the source files
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${SDLPoP_SOURCE_DIR}/..")
+@@ -18,39 +27,86 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${SDLPoP_SOURCE_DIR}/..")
+ 
+ #set(SDL2 "/usr/local/Cellar/sdl2/2.0.5")
+ 
+-if (NOT(WIN32) AND (DEFINED SDL2))
++set(SDL2_TARGET "")
++set(SDL2_MAIN_TARGET "")
++set(SDL2_IMAGE_TARGET "")
++
++find_package(SDL2 QUIET CONFIG)
++if (TARGET SDL2::SDL2)
++    set(SDL2_TARGET SDL2::SDL2)
++elseif (TARGET SDL2::SDL2-static)
++    set(SDL2_TARGET SDL2::SDL2-static)
++endif()
++if (TARGET SDL2::SDL2main)
++    set(SDL2_MAIN_TARGET SDL2::SDL2main)
++endif()
++
++find_package(SDL2_image QUIET CONFIG)
++if (TARGET SDL2_image::SDL2_image)
++    set(SDL2_IMAGE_TARGET SDL2_image::SDL2_image)
++elseif (TARGET SDL2_image::SDL2_image-static)
++    set(SDL2_IMAGE_TARGET SDL2_image::SDL2_image-static)
++endif()
++
++if (NOT(WIN32) AND (DEFINED SDL2) AND NOT SDL2_TARGET)
+     include_directories(${SDL2}/include/SDL2)
+     link_directories(${SDL2}/lib)
  endif()
  
+ if (WIN32)
+-    if (MSVC)
+-        # Don't let Visual Studio run CMake
+-        message(SEND_ERROR "To build using MSVC on Windows, you can use NMake or run build.bat.")
+-        return()
++    if (NOT MSVC)
++        if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
++            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mwindows")
++        endif()
++
++        if (NOT(DEFINED SDL2))
++            cmake_policy(SET CMP0015 NEW)
++            set(SDL2 "../../SDL2-2.0.8")
++        endif()
++
++        if (CMAKE_SIZEOF_VOID_P EQUAL 8)
++            set(SDL2_ARCH "x86_64-w64-mingw32")
++        else()
++            set(SDL2_ARCH "i686-w64-mingw32")
++        endif()
++
++        include_directories(${SDL2}/${SDL2_ARCH}/include)
++        link_directories(${SDL2}/${SDL2_ARCH}/lib)
++        if (NOT SDL2_TARGET)
++            set(SDL2_TARGET SDL2)
++        endif()
++        if (NOT SDL2_MAIN_TARGET)
++            set(SDL2_MAIN_TARGET SDL2main)
++        endif()
++        if (NOT SDL2_IMAGE_TARGET)
++            set(SDL2_IMAGE_TARGET SDL2_image)
++        endif()
+     endif()
++endif()
+ 
+-    # Use the -mwindows compiler flag when compiling with MinGW to hide the console window
+-    # Only do this when not in debug mode
+-    if (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
+-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mwindows")
+-    endif (NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
+-
+-    # If the location of SDL2 is not specified, we will try to guess it.
+-    if (NOT(DEFINED SDL2))
+-        cmake_policy(SET CMP0015 NEW) # suppress warning about relative paths
+-        set(SDL2 "../../SDL2-2.0.8")
 +set(SDLPOPMOD_SOURCE_DIR "" CACHE PATH "Path to the SDLPopMod src directory")
 +if (NOT SDLPOPMOD_SOURCE_DIR)
 +    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../SDLPopMod/src/sdlpopmod_hook.c")
 +        set(SDLPOPMOD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../SDLPopMod/src")
 +    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../sdlpopmod/src/sdlpopmod_hook.c")
 +        set(SDLPOPMOD_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../sdlpopmod/src")
-+    endif()
+     endif()
 +endif()
 +
++if (EXISTS "${SDLPOPMOD_SOURCE_DIR}/sdlpopmod_hook.c")
++    set(SDLPOPMOD_LINK_LIBS "")
++    include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${SDLPOPMOD_SOURCE_DIR})
+ 
+-    # Automatically detect whether we need the x86 or x64 version of the SDL2 library.
+-    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+-        set(SDL2_ARCH "x86_64-w64-mingw32")
++    find_package(CURL QUIET CONFIG)
++    if (TARGET CURL::libcurl)
++        list(APPEND SDLPOPMOD_LINK_LIBS CURL::libcurl)
+     else()
+-        set(SDL2_ARCH "i686-w64-mingw32")
++        find_package(CURL REQUIRED MODULE)
++        include_directories(${CURL_INCLUDE_DIRS})
++        list(APPEND SDLPOPMOD_LINK_LIBS ${CURL_LIBRARIES})
+     endif()
+ 
+-    include_directories(${SDL2}/${SDL2_ARCH}/include)
+-    link_directories(${SDL2}/${SDL2_ARCH}/lib)
++    add_definitions(-DSDLPOPMOD_ENABLED=1)
+ endif()
+ 
  set(SOURCE_FILES
-         main.c
-         common.h
-@@ -82,6 +91,25 @@ set(SOURCE_FILES
+@@ -82,6 +138,18 @@ set(SOURCE_FILES
          icon.rc
          )
  
 +if (EXISTS "${SDLPOPMOD_SOURCE_DIR}/sdlpopmod_hook.c")
-+    find_package(CURL REQUIRED)
-+    find_package(SQLite3 REQUIRED)
-+    include(FindPkgConfig)
-+    pkg_search_module(SDLPOPMOD_SDL2 REQUIRED sdl2)
-+    pkg_search_module(SDLPOPMOD_SDL2IMAGE REQUIRED SDL2_image)
-+
 +    list(APPEND SOURCE_FILES
 +        ${SDLPOPMOD_SOURCE_DIR}/sdlpopmod_hook.c
 +        ${SDLPOPMOD_SOURCE_DIR}/database.c
@@ -37,68 +146,48 @@ index ee8da73..86e0e2a 100644
 +        ${SDLPOPMOD_SOURCE_DIR}/ui.c
 +        ${SDLPOPMOD_SOURCE_DIR}/saves.c
 +        ${SDLPOPMOD_SOURCE_DIR}/ini_manager.c
-+        ${SDLPOPMOD_SOURCE_DIR}/util.c
-+    )
++        ${SDLPOPMOD_SOURCE_DIR}/util.c)
 +endif()
 +
  if (NOT(APPLE AND CREATE_BUNDLE))
      add_executable(prince ${SOURCE_FILES})
  else()
-@@ -138,3 +166,13 @@ elseif(PSP) # Linux, *BSD, etc.
- else()
-     	target_link_libraries(prince SDL2 SDL2_image m)
+@@ -116,9 +184,17 @@ else()
  endif()
-+
-+if (EXISTS "${SDLPOPMOD_SOURCE_DIR}/sdlpopmod_hook.c")
-+    target_include_directories(prince PRIVATE
-+        ${SDLPOPMOD_SOURCE_DIR}
-+        ${SDLPOPMOD_SDL2_INCLUDE_DIRS}
-+        ${SDLPOPMOD_SDL2IMAGE_INCLUDE_DIRS}
-+    )
-+    target_link_libraries(prince CURL::libcurl SQLite::SQLite3)
-+    target_compile_definitions(prince PRIVATE _POSIX_C_SOURCE=200809L SDLPOPMOD_ENABLED=1)
+ 
+ if(WIN32)
+-    target_link_libraries(prince mingw32 SDL2main SDL2 SDL2_image)
++    if (MSVC)
++        target_link_libraries(prince PRIVATE ${SDL2_MAIN_TARGET} ${SDL2_TARGET} ${SDL2_IMAGE_TARGET} Shell32)
++    else()
++        target_link_libraries(prince PRIVATE mingw32 ${SDL2_MAIN_TARGET} ${SDL2_TARGET} ${SDL2_IMAGE_TARGET})
++    endif()
+ elseif(APPLE)
+-    target_link_libraries(prince SDL2main SDL2 SDL2_image m)
++    if (SDL2_TARGET AND SDL2_IMAGE_TARGET)
++        target_link_libraries(prince PRIVATE ${SDL2_MAIN_TARGET} ${SDL2_TARGET} ${SDL2_IMAGE_TARGET} m)
++    else()
++        target_link_libraries(prince PRIVATE SDL2main SDL2 SDL2_image m)
++    endif()
+ elseif(PSP) # Linux, *BSD, etc.
+ 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3")
+ 	include(FindPkgConfig)
+@@ -136,5 +212,17 @@ elseif(PSP) # Linux, *BSD, etc.
+ 		TITLE prince
+ 	)
+ else()
+-    	target_link_libraries(prince SDL2 SDL2_image m)
++    if (SDL2_TARGET AND SDL2_IMAGE_TARGET)
++        target_link_libraries(prince PRIVATE ${SDL2_TARGET} ${SDL2_IMAGE_TARGET} m)
++    else()
++        target_link_libraries(prince PRIVATE SDL2 SDL2_image m)
++    endif()
 +endif()
-diff --git a/src/seg009.c b/src/seg009.c
-index a6c496e..9100720 100644
---- a/src/seg009.c
-+++ b/src/seg009.c
-@@ -19,6 +19,9 @@ The authors of this program may be contacted at https://forum.princed.org
- */
- 
- #include "common.h"
-+#ifdef SDLPOPMOD_ENABLED
-+#include "sdlpopmod_hook.h"
-+#endif
- #include <time.h>
- #include <errno.h>
- 
-@@ -2786,10 +2789,13 @@ void update_screen() {
- 	} else {
- 		SDL_UpdateTexture(target_texture, NULL, surface->pixels, surface->pitch);
- 	}
--	SDL_RenderClear(renderer_);
--	SDL_RenderCopy(renderer_, target_texture, NULL, NULL);
--	SDL_RenderPresent(renderer_);
--}
-+		SDL_RenderClear(renderer_);
-+		SDL_RenderCopy(renderer_, target_texture, NULL, NULL);
-+#ifdef SDLPOPMOD_ENABLED
-+		sdlpopmod_before_present(window_, renderer_);
-+#endif
-+		SDL_RenderPresent(renderer_);
-+	}
- 
- // seg009:9289
- void set_pal_arr(int start,int count,const rgb_type* array) {
-@@ -3432,6 +3438,11 @@ void process_events() {
- 	// simultaneous SDL2 KEYDOWN and TEXTINPUT events.)
- 	SDL_Event event;
- 	while (SDL_PollEvent(&event) == 1) { // while there are still events to be processed
-+#ifdef SDLPOPMOD_ENABLED
-+		if (!sdlpopmod_handle_event(window_, renderer_, &event)) {
-+			continue;
-+		}
-+#endif
- 		switch (event.type) {
- 			case SDL_KEYDOWN:
- 			{
++
++if (SDLPOPMOD_LINK_LIBS)
++    target_link_libraries(prince PRIVATE ${SDLPOPMOD_LINK_LIBS})
++endif()
++
++if(WIN32)
++    set_target_properties(prince PROPERTIES WIN32_EXECUTABLE TRUE)
+ endif()

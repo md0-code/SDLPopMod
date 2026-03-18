@@ -1,7 +1,6 @@
 #include "util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -10,7 +9,36 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#define SPM_MKDIR(path) _mkdir(path)
+#else
+#include <dirent.h>
 #include <unistd.h>
+#define SPM_MKDIR(path) mkdir(path, 0755)
+#endif
+
+static int util_is_path_sep(char ch) {
+    return ch == '/' || ch == '\\';
+}
+
+static size_t util_root_prefix_len(const char *path) {
+    if (!path || !*path) {
+        return 0;
+    }
+    if (isalpha((unsigned char)path[0]) && path[1] == ':') {
+        if (util_is_path_sep(path[2])) {
+            return 3;
+        }
+        return 2;
+    }
+    if (util_is_path_sep(path[0])) {
+        return 1;
+    }
+    return 0;
+}
 
 char *util_strdup(const char *value) {
     size_t len;
@@ -43,6 +71,18 @@ char *util_strndup(const char *value, size_t n) {
     return copy;
 }
 
+char *util_strtok_next(char *value, const char *delimiters, char **context) {
+#ifdef _WIN32
+    return strtok_s(value, delimiters, context);
+#else
+    return strtok_r(value, delimiters, context);
+#endif
+}
+
+int util_path_is_absolute(const char *path) {
+    return util_root_prefix_len(path) != 0;
+}
+
 char *util_path_join(const char *left, const char *right) {
     size_t left_len;
     size_t right_len;
@@ -55,10 +95,13 @@ char *util_path_join(const char *left, const char *right) {
     if (!right) {
         return util_strdup(left);
     }
+    if (util_path_is_absolute(right)) {
+        return util_strdup(right);
+    }
 
     left_len = strlen(left);
     right_len = strlen(right);
-    need_sep = left_len > 0 && left[left_len - 1] != '/';
+    need_sep = left_len > 0 && !util_is_path_sep(left[left_len - 1]);
     joined = (char *)malloc(left_len + right_len + (size_t)need_sep + 1);
     if (!joined) {
         return NULL;
@@ -74,13 +117,26 @@ char *util_path_join(const char *left, const char *right) {
 }
 
 char *util_parent_dir(const char *path) {
-    const char *slash;
+    const char *slash = NULL;
+    const char *candidate;
+    size_t root_len;
     if (!path) {
         return NULL;
     }
-    slash = strrchr(path, '/');
+    root_len = util_root_prefix_len(path);
+    candidate = strrchr(path, '/');
+    if (candidate) {
+        slash = candidate;
+    }
+    candidate = strrchr(path, '\\');
+    if (candidate && (!slash || candidate > slash)) {
+        slash = candidate;
+    }
     if (!slash) {
         return util_strdup(".");
+    }
+    if ((size_t)(slash - path) < root_len) {
+        return util_strndup(path, root_len);
     }
     if (slash == path) {
         return util_strdup("/");
@@ -91,6 +147,7 @@ char *util_parent_dir(const char *path) {
 int util_mkdir_p(const char *path) {
     char *copy;
     char *cursor;
+    size_t root_len;
 
     if (!path || !*path) {
         return -1;
@@ -101,10 +158,12 @@ int util_mkdir_p(const char *path) {
         return -1;
     }
 
-    for (cursor = copy + 1; *cursor; ++cursor) {
-        if (*cursor == '/') {
+    root_len = util_root_prefix_len(copy);
+
+    for (cursor = copy + (root_len > 0 ? root_len : 1); *cursor; ++cursor) {
+        if (util_is_path_sep(*cursor)) {
             *cursor = '\0';
-            if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+            if (*copy != '\0' && SPM_MKDIR(copy) != 0 && errno != EEXIST) {
                 free(copy);
                 return -1;
             }
@@ -112,7 +171,7 @@ int util_mkdir_p(const char *path) {
         }
     }
 
-    if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
+    if (SPM_MKDIR(copy) != 0 && errno != EEXIST) {
         free(copy);
         return -1;
     }
@@ -229,9 +288,15 @@ char *util_iso8601_now(void) {
     char buffer[32];
 
     now = time(NULL);
+#ifdef _WIN32
+    if (gmtime_s(&tm_now, &now) != 0) {
+        return NULL;
+    }
+#else
     if (!gmtime_r(&now, &tm_now)) {
         return NULL;
     }
+#endif
 
     if (strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &tm_now) == 0) {
         return NULL;
@@ -239,11 +304,28 @@ char *util_iso8601_now(void) {
     return util_strdup(buffer);
 }
 
+char *util_exe_dir(void) {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD len = GetModuleFileNameA(NULL, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return NULL;
+    }
+    return util_parent_dir(buf);
+#else
+    char buf[4096];
+    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        return NULL;
+    }
+    buf[len] = '\0';
+    return util_parent_dir(buf);
+#endif
+}
+
 char *util_resolve_data_dir(const char *override_dir) {
     const char *env_dir;
-    const char *xdg;
-    const char *home;
-    char *path;
+    char *exe_dir;
 
     if (override_dir && *override_dir) {
         return util_strdup(override_dir);
@@ -254,25 +336,11 @@ char *util_resolve_data_dir(const char *override_dir) {
         return util_strdup(env_dir);
     }
 
-    if (util_file_exists("sdlpopmod_data")) {
-        return util_strdup("sdlpopmod_data");
-    }
-
-    xdg = getenv("XDG_DATA_HOME");
-    if (xdg && *xdg) {
-        return util_path_join(xdg, "sdlpop-sdlpopmod");
-    }
-
-    home = getenv("HOME");
-    if (home && *home) {
-        path = util_path_join(home, ".local/share");
-        if (!path) {
-            return NULL;
-        }
-        env_dir = path;
-        path = util_path_join(env_dir, "sdlpop-sdlpopmod");
-        free((void *)env_dir);
-        return path;
+    /* Portable: default to the directory containing the executable so that
+     * the entire installation can be moved as a self-contained folder. */
+    exe_dir = util_exe_dir();
+    if (exe_dir) {
+        return exe_dir;
     }
 
     return util_strdup("sdlpopmod_data");
@@ -323,6 +391,67 @@ int util_copy_file(const char *src, const char *dst) {
 }
 
 static int remove_tree_recursive(const char *path) {
+#ifdef _WIN32
+    DWORD attrs;
+    HANDLE find_handle;
+    WIN32_FIND_DATAA find_data;
+    char *pattern;
+
+    attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD last_error = GetLastError();
+        return (last_error == ERROR_FILE_NOT_FOUND || last_error == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return RemoveDirectoryA(path) ? 0 : -1;
+        }
+        return DeleteFileA(path) ? 0 : -1;
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return DeleteFileA(path) ? 0 : -1;
+    }
+
+    pattern = util_path_join(path, "*");
+    if (!pattern) {
+        return -1;
+    }
+
+    find_handle = FindFirstFileA(pattern, &find_data);
+    free(pattern);
+    if (find_handle == INVALID_HANDLE_VALUE) {
+        DWORD last_error = GetLastError();
+        if (last_error == ERROR_FILE_NOT_FOUND) {
+            return RemoveDirectoryA(path) ? 0 : -1;
+        }
+        return -1;
+    }
+
+    do {
+        char *child_path;
+
+        if (strcmp(find_data.cFileName, ".") == 0 || strcmp(find_data.cFileName, "..") == 0) {
+            continue;
+        }
+
+        child_path = util_path_join(path, find_data.cFileName);
+        if (!child_path) {
+            FindClose(find_handle);
+            return -1;
+        }
+        if (remove_tree_recursive(child_path) != 0) {
+            free(child_path);
+            FindClose(find_handle);
+            return -1;
+        }
+        free(child_path);
+    } while (FindNextFileA(find_handle, &find_data) != 0);
+
+    FindClose(find_handle);
+    return RemoveDirectoryA(path) ? 0 : -1;
+#else
     DIR *dir;
     struct dirent *entry;
     struct stat st;
@@ -360,6 +489,7 @@ static int remove_tree_recursive(const char *path) {
 
     closedir(dir);
     return rmdir(path);
+#endif
 }
 
 int util_remove_tree(const char *path) {
@@ -367,6 +497,112 @@ int util_remove_tree(const char *path) {
 }
 
 int util_move_children_up_if_single_root(const char *dir) {
+#ifdef _WIN32
+    HANDLE root;
+    WIN32_FIND_DATAA entry;
+    char *root_pattern = NULL;
+    char *single_name = NULL;
+    char *single_path = NULL;
+    char *sub_pattern = NULL;
+    HANDLE subdir = INVALID_HANDLE_VALUE;
+    WIN32_FIND_DATAA subentry;
+    char *src = NULL;
+    char *dst = NULL;
+    int item_count = 0;
+    int result = -1;
+    DWORD attrs;
+
+    root_pattern = util_path_join(dir, "*");
+    if (!root_pattern) {
+        return -1;
+    }
+
+    root = FindFirstFileA(root_pattern, &entry);
+    free(root_pattern);
+    if (root == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+
+    do {
+        if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+            continue;
+        }
+        ++item_count;
+        if (item_count > 1) {
+            FindClose(root);
+            return 0;
+        }
+        single_name = util_strdup(entry.cFileName);
+        if (!single_name) {
+            FindClose(root);
+            return -1;
+        }
+        single_path = util_path_join(dir, entry.cFileName);
+        if (!single_path) {
+            free(single_name);
+            FindClose(root);
+            return -1;
+        }
+        attrs = GetFileAttributesA(single_path);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            free(single_name);
+            free(single_path);
+            FindClose(root);
+            return 0;
+        }
+    } while (FindNextFileA(root, &entry) != 0);
+    FindClose(root);
+
+    if (item_count != 1 || !single_name || !single_path) {
+        free(single_name);
+        free(single_path);
+        return 0;
+    }
+
+    sub_pattern = util_path_join(single_path, "*");
+    if (!sub_pattern) {
+        goto cleanup;
+    }
+
+    subdir = FindFirstFileA(sub_pattern, &subentry);
+    free(sub_pattern);
+    sub_pattern = NULL;
+    if (subdir == INVALID_HANDLE_VALUE) {
+        goto cleanup;
+    }
+
+    do {
+        if (strcmp(subentry.cFileName, ".") == 0 || strcmp(subentry.cFileName, "..") == 0) {
+            continue;
+        }
+        src = util_path_join(single_path, subentry.cFileName);
+        dst = util_path_join(dir, subentry.cFileName);
+        if (!src || !dst || MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) == 0) {
+            goto cleanup;
+        }
+        free(src);
+        free(dst);
+        src = NULL;
+        dst = NULL;
+    } while (FindNextFileA(subdir, &subentry) != 0);
+
+    if (!RemoveDirectoryA(single_path)) {
+        goto cleanup;
+    }
+
+    result = 0;
+
+cleanup:
+    if (subdir != INVALID_HANDLE_VALUE) {
+        FindClose(subdir);
+    }
+    free(single_name);
+    free(single_path);
+    free(sub_pattern);
+    free(src);
+    free(dst);
+    return result;
+#else
     DIR *root;
     struct dirent *entry;
     char *single_name = NULL;
@@ -458,6 +694,7 @@ cleanup:
     free(src);
     free(dst);
     return result;
+#endif
 }
 
 char *util_shell_quote(const char *value) {

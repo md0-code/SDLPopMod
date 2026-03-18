@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 typedef struct {
     char *section;
     char *key;
@@ -227,9 +231,15 @@ int spm_ini_save(IniDoc *doc, const char *path) {
     }
     fp = NULL;
 
+    #ifdef _WIN32
+    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
+        goto cleanup;
+    }
+    #else
     if (rename(tmp_path, path) != 0) {
         goto cleanup;
     }
+    #endif
 
     result = 0;
 
