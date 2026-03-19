@@ -26,6 +26,12 @@
 #if defined(SDLPOPMOD_HOOK_PREVIEW)
 extern SDL_Window   *window_;
 extern SDL_Renderer *renderer_;
+#else
+typedef int rw_process_func_type(SDL_RWops* rw, void* data, size_t data_size);
+
+void save_ingame_settings(void);
+void process_ingame_settings_user_managed(SDL_RWops *rw,
+                                          rw_process_func_type process_func);
 #endif
 
 typedef struct {
@@ -92,51 +98,6 @@ static void sdlpopmod_load_persisted_active_mod_id(char out_mod_id[32])
     }
 }
 
-/* Public domain 8x8 bitmap font, same visual style as the standalone UI. */
-static const unsigned char font8x8_basic[128][8] = {
-    {0,0,0,0,0,0,0,0},{126,129,165,129,189,153,129,126},{126,255,219,255,195,231,255,126},
-    {108,254,254,254,124,56,16,0},{16,56,124,254,124,56,16,0},{56,124,56,254,254,124,56,124},
-    {16,16,56,124,254,124,56,124},{0,0,24,60,60,24,0,0},{255,255,231,195,195,231,255,255},
-    {0,60,102,66,66,102,60,0},{255,195,153,189,189,153,195,255},{15,7,15,125,204,204,204,120},
-    {60,102,102,102,60,24,126,24},{63,51,63,48,48,112,240,224},{127,99,127,99,99,103,230,192},
-    {24,219,60,231,231,60,219,24},{128,224,248,254,248,224,128,0},{2,14,62,254,62,14,2,0},
-    {24,60,126,24,24,126,60,24},{102,102,102,102,102,0,102,0},{127,219,219,123,27,27,27,0},
-    {62,99,56,108,108,56,204,120},{0,0,0,0,126,126,126,0},{24,60,126,24,126,60,24,255},
-    {24,60,126,24,24,24,24,0},{24,24,24,24,126,60,24,0},{0,24,12,254,12,24,0,0},
-    {0,48,96,254,96,48,0,0},{0,0,192,192,192,254,0,0},{0,36,102,255,102,36,0,0},
-    {0,24,60,126,255,255,0,0},{0,255,255,126,60,24,0,0},{0,0,0,0,0,0,0,0},{24,60,60,24,24,0,24,0},
-    {102,102,36,0,0,0,0,0},{102,102,255,102,255,102,102,0},{24,62,96,60,6,124,24,0},
-    {0,198,204,24,48,102,198,0},{56,108,56,118,220,204,118,0},{24,24,48,0,0,0,0,0},
-    {12,24,48,48,48,24,12,0},{48,24,12,12,12,24,48,0},{0,102,60,255,60,102,0,0},
-    {0,24,24,126,24,24,0,0},{0,0,0,0,0,24,24,48},{0,0,0,126,0,0,0,0},{0,0,0,0,0,24,24,0},
-    {6,12,24,48,96,192,128,0},{124,198,206,222,246,230,124,0},{24,56,24,24,24,24,126,0},
-    {124,198,6,28,48,102,254,0},{124,198,6,60,6,198,124,0},{28,60,108,204,254,12,30,0},
-    {254,192,248,12,6,204,120,0},{60,96,192,252,198,198,124,0},{254,198,12,24,48,48,48,0},
-    {124,198,198,124,198,198,124,0},{124,198,198,126,6,12,120,0},{0,24,24,0,0,24,24,0},
-    {0,24,24,0,0,24,24,48},{12,24,48,96,48,24,12,0},{0,0,126,0,0,126,0,0},{48,24,12,6,12,24,48,0},
-    {124,198,12,24,24,0,24,0},{124,198,222,222,222,192,120,0},{56,108,198,198,254,198,198,0},
-    {252,102,102,124,102,102,252,0},{60,102,192,192,192,102,60,0},{248,108,102,102,102,108,248,0},
-    {254,98,104,120,104,98,254,0},{254,98,104,120,104,96,240,0},{60,102,192,192,206,102,62,0},
-    {198,198,198,254,198,198,198,0},{60,24,24,24,24,24,60,0},{30,12,12,12,204,204,120,0},
-    {230,102,108,120,108,102,230,0},{240,96,96,96,98,102,254,0},{198,238,254,214,198,198,198,0},
-    {198,230,246,222,206,198,198,0},{124,198,198,198,198,198,124,0},{252,102,102,124,96,96,240,0},
-    {124,198,198,198,214,204,118,0},{252,102,102,124,108,102,230,0},{124,198,224,120,28,198,124,0},
-    {126,126,90,24,24,24,60,0},{198,198,198,198,198,198,124,0},{198,198,198,198,198,108,56,0},
-    {198,198,198,214,254,238,198,0},{198,198,108,56,56,108,198,0},{102,102,102,60,24,24,60,0},
-    {254,198,140,24,50,102,254,0},{60,48,48,48,48,48,60,0},{192,96,48,24,12,6,2,0},
-    {60,12,12,12,12,12,60,0},{16,56,108,198,0,0,0,0},{0,0,0,0,0,0,0,255},{24,24,12,0,0,0,0,0},
-    {0,0,120,12,124,204,118,0},{224,96,96,124,102,102,220,0},{0,0,124,198,192,198,124,0},
-    {28,12,12,124,204,204,118,0},{0,0,124,198,254,192,124,0},{28,54,48,120,48,48,120,0},
-    {0,0,118,204,204,124,12,248},{224,96,108,118,102,102,230,0},{24,0,56,24,24,24,60,0},
-    {6,0,6,6,6,102,102,60},{224,96,102,108,120,108,230,0},{56,24,24,24,24,24,60,0},
-    {0,0,236,254,214,214,214,0},{0,0,220,102,102,102,102,0},{0,0,124,198,198,198,124,0},
-    {0,0,220,102,102,124,96,240},{0,0,118,204,204,124,12,30},{0,0,220,118,102,96,240,0},
-    {0,0,118,192,124,6,236,0},{16,48,124,48,48,54,28,0},{0,0,204,204,204,204,118,0},
-    {0,0,198,198,198,108,56,0},{0,0,198,214,214,254,108,0},{0,0,198,108,56,108,198,0},
-    {0,0,198,198,198,126,6,124},{0,0,254,152,48,100,254,0},{14,24,24,112,24,24,14,0},
-    {24,24,24,0,24,24,24,0},{112,24,24,14,24,24,112,0},{118,220,0,0,0,0,0,0},{0,16,56,108,198,198,254,0}
-};
-
 /* ---------------------------------------------------------------------------
  * Levelset helper
  * ---------------------------------------------------------------------------*/
@@ -162,17 +123,84 @@ static void request_levelset_switch(void)
 {
 #if !defined(SDLPOPMOD_HOOK_PREVIEW)
     g_state.pending_levelset_switch = 1;
-    last_key_scancode = (int)SDL_SCANCODE_R | WITH_CTRL;
+    start_level = -1;
+    if (is_menu_shown) {
+        menu_was_closed();
+    }
+    start_game();
 #endif
 }
 
-static void reload_levelset_runtime_state(void)
-{
 #if !defined(SDLPOPMOD_HOOK_PREVIEW)
-    load_global_options();
-    load_mod_options();
-#endif
+static int sdlpopmod_process_rw_write(SDL_RWops *rw, void *data, size_t data_size)
+{
+    return (int)SDL_RWwrite(rw, data, data_size, 1);
 }
+
+static int sdlpopmod_process_rw_read(SDL_RWops *rw, void *data, size_t data_size)
+{
+    return (int)SDL_RWread(rw, data, data_size, 1);
+}
+
+static int sdlpopmod_capture_user_settings(byte *buffer, size_t capacity,
+                                           size_t *captured_size)
+{
+    SDL_RWops *rw;
+    Sint64 size;
+
+    rw = SDL_RWFromMem(buffer, (int)capacity);
+    if (!rw) {
+        return -1;
+    }
+    process_ingame_settings_user_managed(rw, sdlpopmod_process_rw_write);
+    size = SDL_RWtell(rw);
+    SDL_RWclose(rw);
+    if (size < 0 || (size_t)size > capacity) {
+        return -1;
+    }
+    *captured_size = (size_t)size;
+    return 0;
+}
+
+static int sdlpopmod_restore_user_settings(const byte *buffer, size_t size)
+{
+    SDL_RWops *rw;
+
+    rw = SDL_RWFromConstMem(buffer, (int)size);
+    if (!rw) {
+        return -1;
+    }
+    process_ingame_settings_user_managed(rw, sdlpopmod_process_rw_read);
+    SDL_RWclose(rw);
+    return 0;
+}
+
+static void apply_levelset_runtime_state_before_restart(void)
+{
+    byte user_settings[POP_MAX_OPTIONS_SIZE] = {0};
+    size_t user_settings_size = 0;
+
+    if (sdlpopmod_capture_user_settings(user_settings, sizeof(user_settings),
+                                        &user_settings_size) != 0) {
+        return;
+    }
+
+    /* Ctrl+R only restarts gameplay inside the same process. To make a newly
+     * selected levelset take effect, refresh the runtime option state to the
+     * same sequence used on startup: global options, then user overrides, then
+     * levelset-specific options for the newly written INI levelset. */
+    load_global_options();
+    if (sdlpopmod_restore_user_settings(user_settings, user_settings_size) != 0) {
+        return;
+    }
+    load_mod_options();
+    save_ingame_settings();
+}
+#else
+static void apply_levelset_runtime_state_before_restart(void)
+{
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Background catalog sync + auto-download
@@ -438,10 +466,10 @@ void sdlpopmod_open_mod_list(void)
             g_state.saves_swapped_in = 0;
         }
         if (set_levelset(g_state.ini_path, mods_dir, NULL) == 0) {
-            reload_levelset_runtime_state();
             db_set_setting("active_mod_id", NULL);
             db_set_setting("selected_mod_id", SDLPOPMOD_ORIGINAL_ID);
             g_state.active_mod_id[0] = '\0';
+            apply_levelset_runtime_state_before_restart();
             request_levelset_switch();
         }
         free(mods_dir);
@@ -471,14 +499,13 @@ void sdlpopmod_open_mod_list(void)
         goto cleanup;
     }
 
-    reload_levelset_runtime_state();
-
     snprintf(g_state.active_mod_id, sizeof(g_state.active_mod_id),
              "%s", selected);
     played_at = util_iso8601_now();
     db_record_mod_played(selected, played_at);
     db_set_setting("active_mod_id", selected);
     db_set_setting("selected_mod_id", selected);
+    apply_levelset_runtime_state_before_restart();
     request_levelset_switch();
 
 cleanup:

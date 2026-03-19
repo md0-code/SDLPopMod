@@ -1,5 +1,5 @@
 diff --git a/src/menu.c b/src/menu.c
-index 469fd13..4b0ff37 100644
+index 469fd13..9cec587 100644
 --- a/src/menu.c
 +++ b/src/menu.c
 @@ -19,6 +19,9 @@ The authors of this program may be contacted at https://forum.princed.org
@@ -40,3 +40,120 @@ index 469fd13..4b0ff37 100644
  		case PAUSE_MENU_SETTINGS:
  			drawn_menu = 1;
  			hovering_pause_menu_item = SETTINGS_MENU_GENERAL;
+@@ -2314,6 +2324,7 @@ void process_ingame_settings_user_managed(SDL_RWops* rw, rw_process_func_type pr
+ 	process(enable_info_screen);
+ 	process(is_sound_on);
+ 	process(enable_music);
++	process(cheats_enabled);
+ 	process(enable_controller_rumble);
+ 	process(joystick_threshold);
+ 	process(joystick_only_horizontal);
+@@ -2351,66 +2362,12 @@ void process_ingame_settings_mod_managed(SDL_RWops* rw, rw_process_func_type pro
+ }
+ #undef process
+ 
+-// CRC-32 implementation adapted from:
+-// https://web.archive.org/web/20190108202303/http://www.hackersdelight.org/hdcodetxt/crc.c.txt
+-unsigned int crc32c(unsigned char *message, size_t size) {
+-	int i, j;
+-	unsigned int byte, crc, mask;
+-	static unsigned int table[256];
+-
+-	/* Set up the table, if necessary. */
+-	if (table[1] == 0) {
+-		for (byte = 0; byte <= 255; byte++) {
+-			crc = byte;
+-			for (j = 7; j >= 0; j--) {    // Do eight times.
+-				mask = -(crc & 1);
+-				crc = (crc >> 1) ^ (0xEDB88320 & mask);
+-			}
+-			table[byte] = crc;
+-		}
+-	}
+-
+-	/* Through with table setup, now calculate the CRC. */
+-	i = 0;
+-	crc = 0xFFFFFFFF;
+-	while (size--) {
+-		byte = message[i];
+-		crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF];
+-		i = i + 1;
+-	}
+-	return ~crc;
+-}
+-
+-dword exe_crc = 0;
+-
+-void calculate_exe_crc(void) {
+-	if (exe_crc == 0) {
+-		// Get the CRC32 fingerprint of the executable.
+-		FILE* exe_file = fopen(g_argv[0], "rb");
+-		if (exe_file != NULL) {
+-			fseek(exe_file, 0, SEEK_END);
+-			size_t size = ftell(exe_file);
+-			fseek(exe_file, 0, SEEK_SET);
+-			if (size > 0) {
+-				byte* buffer = malloc(size);
+-				size_t bytes = fread(buffer, 1, size, exe_file);
+-				if (bytes != size) {
+-					fprintf(stderr, "exec changed size during CRC32!?\n");
+-					size = bytes;
+-				}
+-				exe_crc = crc32c(buffer, size);
+-				free(buffer);
+-			}
+-			fclose(exe_file);
+-		}
+-	}
+-}
++static const dword ingame_settings_header = 0x53445043U; // 'SDPC'
+ 
+ void save_ingame_settings(void) {
+ 	SDL_RWops* rw = SDL_RWFromFile(locate_save_file("SDLPoP.cfg"), "wb");
+ 	if (rw != NULL) {
+-		calculate_exe_crc();
+-		SDL_RWwrite(rw, &exe_crc, sizeof(exe_crc), 1);
++		SDL_RWwrite(rw, &ingame_settings_header, sizeof(ingame_settings_header), 1);
+ 		byte levelset_name_length = (byte)strnlen(levelset_name, UINT8_MAX);
+ 		SDL_RWwrite(rw, &levelset_name_length, sizeof(levelset_name_length), 1);
+ 		SDL_RWwrite(rw, levelset_name, levelset_name_length, 1);
+@@ -2435,23 +2392,21 @@ void load_ingame_settings(void) {
+ 	// If there is a SDLPoP.cfg file, let it override the settings
+ 	SDL_RWops* rw = SDL_RWFromFile(cfg_filename, "rb");
+ 	if (rw != NULL) {
+-		// SDLPoP.cfg should be invalidated if the prince executable changes.
+-		// This allows us not to worry about future and backward compatibility of this file.
+-		calculate_exe_crc();
+-		dword expected_crc = 0;
+-		SDL_RWread(rw, &expected_crc, sizeof(expected_crc), 1);
+-//		printf("CRC-32: exe = %x, expected = %x\n", exe_crc, expected_crc);
+-		if (exe_crc == expected_crc) {
+-			byte cfg_levelset_name_length;
+-			char cfg_levelset_name[256] = {0};
+-			SDL_RWread(rw, &cfg_levelset_name_length, sizeof(cfg_levelset_name_length), 1);
+-			SDL_RWread(rw, cfg_levelset_name, cfg_levelset_name_length, 1);
+-//			printf("%s, %s\n", cfg_levelset_name, levelset_name);
+-			process_ingame_settings_user_managed(rw, process_rw_read); // Load the settings.
+-			// For mod-managed settings: discard the CFG settings when switching to different mod.
+-			if (strncmp(levelset_name, cfg_levelset_name, 256) == 0) {
+-				process_ingame_settings_mod_managed(rw, process_rw_read);
+-			}
++		dword header = 0;
++		byte cfg_levelset_name_length;
++		char cfg_levelset_name[256] = {0};
++
++		/* Keep the first dword reserved for future format markers, but do not
++		 * tie the settings file to the exact executable binary. Older cfg files
++		 * stored an executable CRC here, so mismatches are accepted. */
++		SDL_RWread(rw, &header, sizeof(header), 1);
++		(void)header;
++		SDL_RWread(rw, &cfg_levelset_name_length, sizeof(cfg_levelset_name_length), 1);
++		SDL_RWread(rw, cfg_levelset_name, cfg_levelset_name_length, 1);
++		process_ingame_settings_user_managed(rw, process_rw_read); // Load the settings.
++		// For mod-managed settings: discard the CFG settings when switching to different mod.
++		if (strncmp(levelset_name, cfg_levelset_name, 256) == 0) {
++			process_ingame_settings_mod_managed(rw, process_rw_read);
+ 		}
+ 		SDL_RWclose(rw);
+ 	}
+ }

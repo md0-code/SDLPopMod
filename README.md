@@ -1,6 +1,6 @@
 # SDLPopMod
 
-SDLPopMod is a mod management layer for SDLPoP (the open-source Prince of Persia engine). It adds catalog browsing, metadata storage, mod download and extraction, and save-file switching so custom level sets can be discovered and launched with less manual setup.
+SDLPopMod is a mod/custom levels management layer for SDLPoP (the open-source Prince of Persia 1 engine). It adds catalog browsing, metadata storage, mod download and extraction, and save-file switching so custom level sets can be discovered and launched with less manual setup.
 
 ## Purpose
 
@@ -46,7 +46,9 @@ On Windows, the project is set up to work with vcpkg. On Linux, you can use eith
 
 ## Installation
 
-Clone the repository:
+If you want a prebuilt package, download the archive for your platform from the repository's GitHub Releases page and extract it.
+
+To build from source, clone the repository:
 
 ```bash
 git clone https://github.com/<your-user>/SDLPopMod.git
@@ -73,41 +75,9 @@ sudo apt install build-essential cmake ninja-build git curl libcurl4-openssl-dev
 
 ## Build
 
-You can build SDLPopMod either directly with CMake or through the helper scripts in `scripts/`.
+You can build SDLPopMod through the helper scripts in `scripts/`.
 
-### Option 1: CMake presets
-
-Configure and build the default debug preset:
-
-```bash
-cmake --preset default
-cmake --build --preset build-default
-```
-
-Configure and build the release preset:
-
-```bash
-cmake --preset release
-cmake --build --preset build-release
-```
-
-This produces:
-
-- `sdlpopmod_core`, the core library
-- `SDLPopMod`, the shared integration library when `SDLPOPMOD_BUILD_SHARED=ON`
-
-Useful CMake options:
-
-- `SDLPOPMOD_BUILD_SHARED=ON|OFF`
-
-Example manual configure:
-
-```bash
-cmake -S . -B build/default -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build/default
-```
-
-### Option 2: Linux helper script
+### Option 1: Linux helper script
 
 The Linux build script can build and package the project, and can also prepare an integrated SDLPoP checkout under `build/integrated-sdlpop/SDLPoP`.
 
@@ -125,7 +95,9 @@ Default output directories:
 
 Release packaging creates archives in `dist/` by default.
 
-### Option 3: Windows helper script
+These release archives are the same kind of distribution packages that can be published on GitHub Releases for download.
+
+### Option 2: Windows helper script
 
 PowerShell entry point:
 
@@ -136,6 +108,8 @@ PowerShell entry point:
 ```
 
 The Windows workflow expects vcpkg-backed dependency resolution and builds into `build\vcpkg-debug` by default.
+
+When packaging is enabled, the generated archive is suitable for publishing on GitHub Releases as a downloadable distribution package.
 
 ## Project Layout
 
