@@ -360,9 +360,10 @@ static int save_catalog(char *xml) {
     return result;
 }
 
-static void pause_downloads(void) {
+static void pause_downloads(int reason) {
     char until[32];
     snprintf(until, sizeof until, "%lld", (long long)time(NULL) + RETRY_SECONDS);
+    db_set_setting("download_retry_reason", reason == SCRAPER_BROWSER_PAGE ? "browser" : "network");
     db_set_setting("download_retry_after", until);
 }
 
@@ -376,9 +377,11 @@ static int refresh_catalog(void) {
     }
     if (db_get_mod_count() > 0 && catalog_is_fresh()) return 0;
     if (sdlpopmod_download_paused()) return -1;
-    int result = save_catalog(scraper_download_mods_xml());
+    char *xml = scraper_download_mods_xml();
+    int reason = scraper_is_browser_page(xml) ? SCRAPER_BROWSER_PAGE : SCRAPER_RETRY_LATER;
+    int result = save_catalog(xml);
     if (result && db_get_mod_count() == 0 && !SDLPOPMOD_CANCELLED()) {
-        pause_downloads();
+        pause_downloads(reason);
         fprintf(stderr, "SDLPopMod: no playable catalog received. Open mods.xml in your browser from Custom Levels.\n");
     }
     return result;
@@ -408,7 +411,7 @@ static int sync_pending(const char *dir, int online) {
         int result = download_mod(ids[i], dir, 1);
         ui_notify_auto_download(NULL);
         if (result != 0) retry = 1;
-        if (result == SCRAPER_RETRY_LATER) break;
+        if (result == SCRAPER_RETRY_LATER || result == SCRAPER_BROWSER_PAGE) break;
     }
     for (int i = 0; i < count; ++i) free(ids[i]);
     free(ids);
@@ -485,13 +488,16 @@ static int install_level(const char *mod_id, const char *data_dir, int allow_net
             goto cleanup;
         }
         if (sdlpopmod_download_paused()) {
-            rc = SCRAPER_RETRY_LATER;
+            char *reason = db_get_setting("download_retry_reason");
+            /* Older installs recorded the deadline alone. Honor it for native requests. */
+            rc = !reason || strcmp(reason, "browser") == 0 ? SCRAPER_BROWSER_PAGE : SCRAPER_RETRY_LATER;
+            free(reason);
             goto cleanup;
         }
         int transfer = scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL);
         if (transfer != 0) {
-            if (transfer == SCRAPER_RETRY_LATER && !SDLPOPMOD_CANCELLED()) {
-                pause_downloads();
+            if ((transfer == SCRAPER_RETRY_LATER || transfer == SCRAPER_BROWSER_PAGE) && !SDLPOPMOD_CANCELLED()) {
+                pause_downloads(transfer);
                 fprintf(stderr, "SDLPopMod: no ZIP received for %s. Automatic requests resume in 15 minutes. Browser downloads can be imported now.\n", mod_id);
             }
             rc = transfer;
@@ -535,9 +541,18 @@ static int cb_refresh_catalog(void *userdata)
     return refresh_catalog();
 }
 
+int sdlpopmod_install_catalog_set(const char *mod_id)
+{
+    if (!g_state.initialized || !catalog_number(mod_id)) return -1;
+    int result = download_mod(mod_id, g_state.data_dir, 1);
+    if (result != SCRAPER_BROWSER_PAGE || SDLPOPMOD_CANCELLED()) return result;
+    return sdlpopmod_open_download_page(mod_id, 0) == 0 ? SDLPOPMOD_WAITING_FOR_BROWSER : -1;
+}
+
 static int cb_download_mod(const char *mod_id, void *userdata)
 {
-    return download_mod(mod_id, (const char *)userdata, 1);
+    (void)userdata;
+    return sdlpopmod_install_catalog_set(mod_id);
 }
 
 /* ---------------------------------------------------------------------------
@@ -627,6 +642,7 @@ static void activate_mod(char *selected);
 
 void sdlpopmod_open_mod_list(void)
 {
+#ifndef SDLPOPMOD_EXTERNAL_MENU
     UICallbacks  callbacks;
     char        *selected;
     if (!g_state.initialized || !window_ || !renderer_) {
@@ -646,6 +662,7 @@ void sdlpopmod_open_mod_list(void)
     ui_shutdown();
 
     activate_mod(selected);
+#endif
 }
 
 void sdlpopmod_select_mod(const char *id)

@@ -614,14 +614,27 @@ static size_t file_write_cb(void *contents, size_t size, size_t nmemb, void *use
     return fwrite(contents, size, nmemb, fp);
 }
 
+int scraper_is_browser_page(const char *text) {
+    if (!text) return 0;
+    text += strspn(text, " \t\r\n");
+    return (!strncmp(text, "<!doctype html", 14) || !strncmp(text, "<!DOCTYPE html", 14) ||
+            !strncmp(text, "<html", 5)) &&
+           (strstr(text, "Bot controle") || strstr(text, "<title>Even geduld"));
+}
+
 /* An HTTP success can still be the site's browser-verification page. */
-static int is_web_page(const char *path) {
+static int html_download_result(const char *path) {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
-    int c;
-    do { c = fgetc(fp); } while (c != EOF && isspace((unsigned char)c));
+    if (!fp) return -1;
+    char text[8193];
+    size_t n = fread(text, 1, sizeof text - 1, fp);
     fclose(fp);
-    return c == '<';
+    text[n] = 0;
+    const char *body = text + strspn(text, " \t\r\n");
+    if (*body != '<') return -1;
+    if (scraper_is_browser_page(body))
+        return SCRAPER_BROWSER_PAGE;
+    return SCRAPER_RETRY_LATER;
 }
 
 static int perform_download(const char *url, const char *dest_path, scraper_progress_cb progress_cb_fn, void *userdata) {
@@ -687,8 +700,8 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
 #else
             if (rename(part_path, dest_path) == 0) result = 0;
 #endif
-        } else if (closed == 0 && is_web_page(part_path)) {
-            result = SCRAPER_RETRY_LATER;
+        } else if (closed == 0) {
+            result = html_download_result(part_path);
         }
     }
 

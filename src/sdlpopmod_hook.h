@@ -9,6 +9,9 @@
 void sdlpopmod_init(void);
 void sdlpopmod_shutdown(void);
 int sdlpopmod_download_paused(void);
+enum { SDLPOPMOD_WAITING_FOR_BROWSER = 2 };
+/* Explicit player action. The background sync never opens the desktop browser. */
+int sdlpopmod_install_catalog_set(const char *id);
 int sdlpopmod_open_download_page(const char *id, int screenshot);
 char *sdlpopmod_find_import(const char *basename);
 

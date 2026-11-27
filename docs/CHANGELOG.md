@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 (2026-11-27)
+
+- Download opens the selected ZIP in the default browser automatically when PoPOT sends its browser check. Completed files install from Downloads.
+- On Windows, SDL sets display scaling before it creates the game window.
+
 ## 0.2.0 (2026-11-27)
 
 - Search the custom-level catalog by title or author, change its sort order and view screenshots.

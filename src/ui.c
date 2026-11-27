@@ -67,7 +67,7 @@ typedef struct {
     char active_mod_id[32];
     char selected_mod_id[32];
     int download_result_set;  /* set under download_mutex; 1 after a MOD task completes */
-    int download_failed;      /* set under download_mutex; 1 if last MOD task returned error */
+    int download_result;      /* result of the last explicit level download */
 } UIState;
 
 static UIState g_ui;
@@ -676,13 +676,19 @@ static int ui_download_worker(void *userdata) {
         SDL_LockMutex(g_ui.download_mutex);
         g_ui.active_download_mod_id[0] = '\0';
         g_ui.download_result_set = 1;
-        g_ui.download_failed = (cb_result != 0);
+        g_ui.download_result = cb_result;
         g_ui.download_refresh_needed = 1;
         SDL_UnlockMutex(g_ui.download_mutex);
     }
 
     return 0;
 }
+static void ui_show_download_result(int result) {
+    if (result == SDLPOPMOD_WAITING_FOR_BROWSER) ui_set_status("Waiting for the browser download.");
+    else if (result == 0) ui_set_status("Download complete.");
+    else ui_set_status("Download unavailable. Try again later.");
+}
+
 static void ui_ensure_selection_visible(int columns, int rows_per_page) {
     int row;
     if (g_ui.mod_count <= 0) {
@@ -1192,25 +1198,19 @@ const char *ui_run_browser(SDL_Window *window, SDL_Renderer *renderer) {
         if (g_ui.download_mutex) {
             int refresh = poll_auto_download(NULL, 0);
             int result_set = 0;
-            int last_failed = 0;
+            int result = 0;
             SDL_LockMutex(g_ui.download_mutex);
             if (g_ui.download_refresh_needed) {
                 g_ui.download_refresh_needed = 0;
                 result_set = g_ui.download_result_set;
-                last_failed = g_ui.download_failed;
+                result = g_ui.download_result;
                 g_ui.download_result_set = 0;
                 refresh = 1;
             }
             SDL_UnlockMutex(g_ui.download_mutex);
             if (refresh) {
                 ui_reload_mods();
-                if (result_set) {
-                    if (last_failed) {
-                        ui_set_status("Download failed. Check your connection or try again.");
-                    } else {
-                        ui_set_status("Download complete.");
-                    }
-                }
+                if (result_set) ui_show_download_result(result);
             }
         }
         while (SDL_PollEvent(&event)) {
@@ -1541,7 +1541,7 @@ static void ui_native_render(const char *dl_status) {
 
     if (dl_status && *dl_status) snprintf(status, sizeof(status), "Downloading %s", dl_status);
     else if (g_ui.notice) snprintf(status, sizeof(status), "%s", g_ui.status);
-    else if (sdlpopmod_download_paused()) snprintf(status, sizeof(status), "Site unavailable. O: download in browser");
+    else if (sdlpopmod_download_paused()) snprintf(status, sizeof(status), "Automatic downloads paused.");
     else snprintf(status, sizeof(status), "%s", g_ui.status);
     show_text_with_color(&notice_rect, halign_left, valign_top, status, color_7_lightgray);
     show_text_with_color(&controls_rect, halign_left, valign_top,
@@ -1572,12 +1572,13 @@ const char *ui_run_native_menu(void) {
 
         /* Poll background download completion and capture current status. */
         if (g_ui.download_mutex) {
-            int failed = 0;
+            int result_set = 0, result = 0;
             int refresh = poll_auto_download(dl_status, sizeof(dl_status));
             SDL_LockMutex(g_ui.download_mutex);
             if (g_ui.download_refresh_needed) {
                 g_ui.download_refresh_needed = 0;
-                failed = g_ui.download_result_set && g_ui.download_failed;
+                result_set = g_ui.download_result_set;
+                result = g_ui.download_result;
                 g_ui.download_result_set = 0;
                 refresh = 1;
             }
@@ -1587,7 +1588,7 @@ const char *ui_run_native_menu(void) {
             SDL_UnlockMutex(g_ui.download_mutex);
             if (refresh) {
                 ui_reload_mods();
-                if (failed) ui_set_status("Download unavailable. O: download in browser");
+                if (result_set) ui_show_download_result(result);
             }
         }
 

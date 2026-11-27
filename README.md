@@ -23,7 +23,9 @@ The project is intended to integrate with an SDLPoP checkout and provide a smoot
 
 In Custom Levels, press **F3** to search, **Left/Right** to sort, **Tab** to filter installed sets, and **F2** for screenshots. **Enter** plays or downloads the selected set.
 
-If PoPOT asks for browser verification, select a missing set and press **O**. Save the ZIP under its original seven-digit filename in Downloads. The running game checks for completed files every eight seconds, even during the 15-minute automatic-download pause. With an empty catalog, **O** opens `mods.xml` first. Save it under that name in the same folder. If a screenshot is unavailable, press **O** in the preview and save the PNG with its original filename. To use a different download folder or install an existing collection, set `SDLPOPMOD_IMPORT_DIR` before starting the game.
+Select a missing set and press **Enter** to download it. If PoPOT serves its browser check, SDLPopMod opens the selected ZIP in your default browser automatically. With the browser configured to save downloads automatically, the level installs as soon as the running game picks it up. The game checks Downloads every eight seconds. A collection of numbered ZIPs can also be installed by setting `SDLPOPMOD_IMPORT_DIR` before launch.
+
+**O** opens the selected download directly. In an empty catalog it opens `mods.xml`, and in a screenshot preview it opens the PNG. Keep the original filenames when saving these files.
 
 ## License
 
