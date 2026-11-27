@@ -54,6 +54,7 @@ typedef struct {
     int     altered_graphics;
     int     altered_audio;
     int     levels_changed;
+    int n_screenshots;
     double  enjoyment_score;
     double  difficulty_score;
     char   *s_executable_sdlpop;
@@ -318,6 +319,8 @@ static int parse_store(const char *xml, size_t len) {
                             char *av;
                             jlevel_free(&cur); memset(&cur, 0, sizeof(cur));
                             cur.id = xa_find(full, "id");
+                            cur.n_screenshots = -1; /* Older catalogs did not store screenshot counts. */
+                            if ((av = xa_find(full, "n_screenshots")) != NULL) { cur.n_screenshots = atoi(av); free(av); }
                             if ((av = xa_find(full, "pop_version"))     != NULL) { cur.pop_version      = atoi(av); free(av); }
                             if ((av = xa_find(full, "creation_year"))   != NULL) { cur.creation_year    = atoi(av); free(av); }
                             if ((av = xa_find(full, "starting_minutes"))!= NULL) { cur.starting_minutes = atoi(av); free(av); }
@@ -474,9 +477,9 @@ static int serialize_store(JBuf *b) {
                  "\" pop_version=\"%d\" creation_year=\"%d\""
                  " starting_minutes=\"%d\""
                  " altered_graphics=\"%d\" altered_audio=\"%d\""
-                 " levels_changed=\"%d\"",
+                 " levels_changed=\"%d\" n_screenshots=\"%d\"",
                  lv->pop_version, lv->creation_year, lv->starting_minutes,
-                 lv->altered_graphics, lv->altered_audio, lv->levels_changed);
+                 lv->altered_graphics, lv->altered_audio, lv->levels_changed, lv->n_screenshots);
         if (jb_s(b, tmp) != 0) return -1;
         snprintf(tmp, sizeof(tmp),
                  " enjoyment_score=\"%.4f\" difficulty_score=\"%.4f\""
@@ -603,6 +606,7 @@ static int catalog_level(JLevel *lv, const JLevel *old, const ModMetadata *m, co
     lv->altered_graphics = m->altered_graphics;
     lv->altered_audio = m->altered_audio;
     lv->levels_changed = m->levels_changed;
+    lv->n_screenshots = m->n_screenshots;
     lv->enjoyment_score = m->enjoyment_score;
     lv->difficulty_score = m->difficulty_score;
     lv->is_downloaded = old->is_downloaded;
@@ -725,6 +729,7 @@ int db_get_mod(const char *mod_id, ModMetadata *out_mod) {
     out_mod->altered_graphics    = lv->altered_graphics;
     out_mod->altered_audio       = lv->altered_audio;
     out_mod->levels_changed      = lv->levels_changed;
+    out_mod->n_screenshots = lv->n_screenshots;
     out_mod->enjoyment_score     = lv->enjoyment_score;
     out_mod->difficulty_score    = lv->difficulty_score;
     out_mod->s_executable_sdlpop = util_strdup(lv->s_executable_sdlpop ? lv->s_executable_sdlpop : "");
@@ -929,6 +934,7 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
         entry->pop_version      = lv->pop_version;
         entry->creation_year    = lv->creation_year;
         entry->levels_changed   = lv->levels_changed;
+        entry->n_screenshots = lv->n_screenshots;
         entry->altered_graphics = lv->altered_graphics;
         entry->altered_audio    = lv->altered_audio;
         entry->is_downloaded    = lv->is_downloaded;

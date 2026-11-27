@@ -21,7 +21,9 @@ The project is intended to integrate with an SDLPoP checkout and provide a smoot
 - SDL-based UI hook for browsing and selecting mods from inside the game
 - patch-based integration with an upstream SDLPoP checkout
 
-The downloader checks each ZIP before caching it. If popot.org returns a browser-verification page, downloads pause and retry after 15 minutes. To install a set obtained separately, place its ZIP at `levels/<catalog-id>/archive.zip` and start the game.
+In Custom Levels, press **F3** to search, **Left/Right** to sort, **Tab** to filter installed sets, and **F2** for screenshots. **Enter** plays or downloads the selected set.
+
+If PoPOT asks for browser verification, select a missing set and press **O**. Save the ZIP under its original seven-digit filename in Downloads. The running game checks for completed files every eight seconds, even during the 15-minute automatic-download pause. With an empty catalog, **O** opens `mods.xml` first. Save it under that name in the same folder. If a screenshot is unavailable, press **O** in the preview and save the PNG with its original filename. To use a different download folder or install an existing collection, set `SDLPOPMOD_IMPORT_DIR` before starting the game.
 
 ## License
 

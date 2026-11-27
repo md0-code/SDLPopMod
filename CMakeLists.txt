@@ -67,6 +67,17 @@ if(SDLPOPMOD_BUILD_SHARED)
         set(SDL2_TARGET PkgConfig::SDL2)
     endif()
 
+    find_package(SDL2_image QUIET CONFIG)
+    if(TARGET SDL2_image::SDL2_image)
+        set(SDL2_IMAGE_TARGET SDL2_image::SDL2_image)
+    elseif(TARGET SDL2_image::SDL2_image-static)
+        set(SDL2_IMAGE_TARGET SDL2_image::SDL2_image-static)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SDL2_IMAGE REQUIRED IMPORTED_TARGET SDL2_image)
+        set(SDL2_IMAGE_TARGET PkgConfig::SDL2_IMAGE)
+    endif()
+
     add_library(SDLPopMod SHARED
         src/hook_preview_stubs.c
         src/sdlpopmod_hook.c
@@ -76,6 +87,7 @@ if(SDLPOPMOD_BUILD_SHARED)
     target_link_libraries(SDLPopMod PRIVATE
         sdlpopmod_core
         ${SDL2_TARGET}
+        ${SDL2_IMAGE_TARGET}
     )
 
     if(UNIX AND NOT APPLE)

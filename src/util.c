@@ -425,10 +425,10 @@ int util_copy_file(const char *src, const char *dst) {
         }
     }
 
-    if (fclose(in) != 0 || fclose(out) != 0) {
-        return -1;
-    }
-    return 0;
+    int failed = ferror(in);
+    if (fclose(in) != 0) failed = 1;
+    if (fclose(out) != 0) failed = 1;
+    return failed ? -1 : 0;
 }
 
 static int remove_tree_recursive(const char *path) {

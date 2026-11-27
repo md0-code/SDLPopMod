@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (2026-11-27)
+
+- Search the custom-level catalog by title or author, change its sort order and view screenshots.
+- Open the official ZIP or an empty catalog in the desktop browser. Finished downloads install while the game is running, including while automatic requests are paused.
+- Gamepad vibration follows the controller used to play.
+
 ## 0.1.2 (2026-11-27)
 
 - Windows portable folders can contain characters outside the system code page.

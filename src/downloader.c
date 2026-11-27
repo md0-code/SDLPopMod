@@ -122,7 +122,7 @@ static char *powershell_quote(const char *value) {
     return quoted;
 }
 
-int downloader_check_archive(const char *zip_path) {
+static int check_archive(const char *zip_path, int require_game_files) {
     FILE *fp = NULL;
     long long file_size;
     long long tail_size;
@@ -132,6 +132,7 @@ int downloader_check_archive(const char *zip_path) {
     unsigned int central_offset;
     unsigned int i;
     int file_count = 0;
+    int game_files = 0;
     long long total_size = 0;
 
     if (!zip_path) {
@@ -252,6 +253,14 @@ int downloader_check_archive(const char *zip_path) {
                 return -1;
             }
             ++file_count;
+            if (require_game_files) {
+                const char *leaf = strrchr(name, '/');
+                leaf = leaf ? leaf + 1 : name;
+                const char *ext = strrchr(leaf, '.');
+                if (!strcasecmp(leaf, "LEVELS.DAT") || !strcasecmp(leaf, "SDLPoP.ini") ||
+                    !strcasecmp(leaf, "PRINCE.EXE") || (ext && !strcasecmp(ext, ".plv")))
+                    game_files = 1;
+            }
             total_size += uncomp_size;
             if (file_count > SDLPOPMOD_MAX_ARCHIVE_FILES || total_size > SDLPOPMOD_MAX_ARCHIVE_TOTAL_UNCOMPRESSED) {
                 free(name);
@@ -275,8 +284,11 @@ int downloader_check_archive(const char *zip_path) {
     }
 
     fclose(fp);
-    return file_count > 0 ? 0 : -1;
+    return file_count > 0 && (!require_game_files || game_files) ? 0 : -1;
 }
+
+int downloader_check_archive(const char *zip_path) { return check_archive(zip_path, 0); }
+int downloader_check_import(const char *zip_path) { return check_archive(zip_path, 1); }
 
 int downloader_is_safe_archive_path(const char *path) {
     char *copy;

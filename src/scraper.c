@@ -15,11 +15,13 @@
 #ifdef _WIN32
 #include <windows.h>
 static LONG stopping;
+void scraper_reset_cancel(void) { InterlockedExchange(&stopping, 0); }
 void scraper_cancel(void) { InterlockedExchange(&stopping, 1); }
 int scraper_cancelled(void) { return InterlockedCompareExchange(&stopping, 0, 0) != 0; }
 #else
 #include <stdatomic.h>
 static atomic_int stopping;
+void scraper_reset_cancel(void) { atomic_store(&stopping, 0); }
 void scraper_cancel(void) { atomic_store(&stopping, 1); }
 int scraper_cancelled(void) { return atomic_load(&stopping); }
 #endif
@@ -359,6 +361,8 @@ static int set_mod_field(ModMetadata *mod, PendingAuthor **authors, int *authors
         mod->altered_audio = atoi(decoded);
     } else if (strcmp(name, "i_levels_changed") == 0) {
         mod->levels_changed = atoi(decoded);
+    } else if (strcmp(name, "i_screenshots") == 0) {
+        mod->n_screenshots = atoi(decoded);
     } else if (strcmp(name, "f_enjoyment") == 0) {
         mod->enjoyment_score = atof(decoded);
     } else if (strcmp(name, "f_difficulty") == 0) {
@@ -710,3 +714,67 @@ int scraper_download_mod(const char *mod_id, const char *dest_path, scraper_prog
     return perform_download(url, dest_path, progress_cb_fn, userdata);
 }
 
+
+/* A preview is fetched only when the player opens it. Never cache a web verification page as a PNG. */
+static size_t screenshot_write(void *data, size_t size, size_t count, void *user) {
+    MemoryBuffer *buffer = user;
+    if (!size || count > (8u * 1024u * 1024u - buffer->size) / size) return 0;
+    return memory_write_cb(data, size, count, buffer);
+}
+
+typedef struct {
+    time_t deadline;
+    int (*cancel)(void *);
+    void *user;
+} PreviewTransfer;
+
+static int preview_progress(void *userdata, curl_off_t total, curl_off_t done, curl_off_t upload, curl_off_t sent) {
+    PreviewTransfer *transfer = userdata;
+    (void)total; (void)done; (void)upload; (void)sent;
+    return scraper_cancelled() || time(NULL) >= transfer->deadline ||
+           (transfer->cancel && transfer->cancel(transfer->user));
+}
+
+int scraper_download_screenshot(const char *id, int index, const char *path, int (*cancel)(void *), void *user) {
+    char url[256];
+    MemoryBuffer buffer = {0};
+    long response = 0;
+    int result = -1;
+    if (!id || !*id || index < 1 || !path) return -1;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
+        if (!isalnum(*p) && *p != '-' && *p != '_') return -1;
+    snprintf(url, sizeof(url), "https://www.popot.org/custom_levels/screenshots/%s_%d.png", id, index);
+    CURL *curl = scraper_init_curl(url);
+    if (!curl) return -1;
+    PreviewTransfer transfer = {time(NULL) + 12, cancel, user};
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, preview_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 5L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, screenshot_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+    CURLcode code = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+    if (code == CURLE_OK && response == 200 && buffer.size >= 33 &&
+        !memcmp(buffer.data, "\x89PNG\r\n\x1a\n", 8) && !memcmp(buffer.data + 12, "IHDR", 4)) {
+        const unsigned char *dim = (const unsigned char *)buffer.data + 16;
+        if (dim[0] == 0 && dim[1] == 0 && dim[2] < 16 && dim[4] == 0 && dim[5] == 0 && dim[6] < 16) {
+            char *part = malloc(strlen(path) + 6);
+            if (part) {
+                sprintf(part, "%s.part", path);
+                if (util_write_file(part, buffer.data, buffer.size) == 0) {
+#ifdef _WIN32
+                    result = MoveFileExA(part, path, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+                    result = rename(part, path);
+#endif
+                }
+                if (result) remove(part);
+                free(part);
+            }
+        }
+    }
+    free(buffer.data);
+    curl_easy_cleanup(curl);
+    return result;
+}

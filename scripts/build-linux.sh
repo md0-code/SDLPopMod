@@ -156,7 +156,7 @@ test_prince_patch_markers() {
 apply_prince_patches() {
     local patch_name patch_path
 
-    for patch_name in CMakeLists.patch menu.patch init.patch ini.patch; do
+    for patch_name in CMakeLists.patch menu.patch init.patch ini.patch rumble.patch; do
         patch_path="$patch_dir/$patch_name"
         git -C "$prince_dir" apply --check "$patch_path" >/dev/null
         git -C "$prince_dir" apply "$patch_path"
@@ -235,7 +235,6 @@ create_dist_archive() {
     package_root="$staging_root/$archive_base"
 
     mkdir -p "$dist_dir"
-    rm -f "$dist_dir/$archive_name"
     mkdir -p "$package_root"
 
     printf 'SDLPopMod is embedded into prince on Linux; not packaging libSDLPopMod.so.\n'
@@ -277,7 +276,9 @@ create_dist_archive() {
     cp "$repo_root/docs/CHANGELOG.md" "$package_root/docs/"
 
     printf 'Creating archive %s ...\n' "$dist_dir/$archive_name"
-    tar -C "$staging_root" -czf "$dist_dir/$archive_name" "$archive_base"
+    tar -C "$staging_root" -czf "$staging_root/$archive_name" "$archive_base"
+    mv -f "$staging_root/$archive_name" "$dist_dir/$archive_name"
+    find "$dist_dir" -maxdepth 1 -type f -name 'SDLPopMod-*-linux-x64.tar.gz' ! -name "$archive_name" -delete
     rm -rf "$staging_root"
 
     printf '\nRelease archive ready: %s\n' "$dist_dir/$archive_name"
@@ -332,8 +333,4 @@ prince_exe="$prince_dir/prince"
 [[ -f "$prince_exe" ]] || die "prince not found at: $prince_exe"
 
 log_section "Creating release archive"
-if "$do_clean" && [[ -d "$dist_dir" ]]; then
-    printf 'Cleaning existing archive output directory: %s\n' "$dist_dir"
-    rm -rf "$dist_dir"
-fi
 create_dist_archive

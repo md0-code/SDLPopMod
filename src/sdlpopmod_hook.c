@@ -37,6 +37,7 @@ void process_ingame_settings_user_managed(SDL_RWops *rw,
 typedef struct {
     char *data_dir;
     char *ini_path;
+    char *import_dir;
     char  active_mod_id[32];
     int   pending_levelset_switch;
     int   saves_swapped_in;   /* 1 when per-mod saves are in the active save dir */
@@ -48,11 +49,18 @@ static SDLPopModState g_state;
 /* Manual downloads and the background worker share the same archive and extraction paths. */
 #ifdef _WIN32
 #include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
 static SRWLOCK download_lock = SRWLOCK_INIT;
 static void lock_download(void) { AcquireSRWLockExclusive(&download_lock); }
 static void unlock_download(void) { ReleaseSRWLockExclusive(&download_lock); }
 #else
 #include <pthread.h>
+#include <unistd.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <errno.h>
+extern char **environ;
 static pthread_mutex_t download_lock = PTHREAD_MUTEX_INITIALIZER;
 static void lock_download(void) { pthread_mutex_lock(&download_lock); }
 static void unlock_download(void) { pthread_mutex_unlock(&download_lock); }
@@ -73,6 +81,68 @@ static time_t retry_after(void) {
 
 int sdlpopmod_download_paused(void) {
     return retry_after() > time(NULL);
+}
+
+static int catalog_number(const char *id) {
+    return id && strlen(id) == 7 && strspn(id, "0123456789") == 7;
+}
+
+static char *browser_download_dir(void) {
+    const char *override = getenv("SDLPOPMOD_IMPORT_DIR");
+    if (override && *override) return util_strdup(override);
+#ifdef _WIN32
+    PWSTR wide = NULL;
+    char *dir = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &wide))) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+        if (n > 0 && (dir = malloc(n)) != NULL)
+            WideCharToMultiByte(CP_UTF8, 0, wide, -1, dir, n, NULL, NULL);
+        CoTaskMemFree(wide);
+    }
+    return dir;
+#else
+    FILE *pipe = popen("xdg-user-dir DOWNLOAD 2>/dev/null", "r");
+    char dir[4096] = {0};
+    if (pipe) {
+        if (fgets(dir, sizeof dir, pipe)) dir[strcspn(dir, "\r\n")] = 0;
+        if (pclose(pipe) == 0 && dir[0] == '/') return util_strdup(dir);
+    }
+    const char *home = getenv("HOME");
+    return home && *home ? util_path_join(home, "Downloads") : NULL;
+#endif
+}
+
+char *sdlpopmod_find_import(const char *basename) {
+    if (!g_state.import_dir || !basename || !*basename || strpbrk(basename, "/\\:") ||
+        strcmp(basename, ".") == 0 || strcmp(basename, "..") == 0) return NULL;
+    char *path = util_path_join(g_state.import_dir, basename);
+    if (path && util_file_exists(path)) return path;
+    free(path);
+    return NULL;
+}
+
+int sdlpopmod_open_download_page(const char *id, int screenshot) {
+    char url[160];
+    if (id && !catalog_number(id)) return -1;
+    if (screenshot > 0 && id)
+        snprintf(url, sizeof url, "https://www.popot.org/custom_levels/screenshots/%s_%d.png", id, screenshot);
+    else if (id) snprintf(url, sizeof url, "https://www.popot.org/custom_levels/software/%s.zip", id);
+    else snprintf(url, sizeof url, "https://www.popot.org/xml/mods.xml");
+#ifdef _WIN32
+    return (INT_PTR)ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL) > 32 ? 0 : -1;
+#else
+    /* Hand the URL to the desktop without tying the browser lifetime to the game. */
+    int status;
+    pid_t launcher = fork();
+    if (launcher < 0) return -1;
+    if (launcher == 0) {
+        pid_t browser;
+        char *args[] = {"xdg-open", url, NULL};
+        _exit(posix_spawnp(&browser, args[0], NULL, NULL, args, environ) == 0 ? 0 : 1);
+    }
+    while (waitpid(launcher, &status, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+#endif
 }
 
 static int sdlpopmod_parse_mod_id_from_levelset(const char *levelset, char out_mod_id[32])
@@ -269,25 +339,54 @@ static int catalog_is_fresh(void) {
     return fresh;
 }
 
-static int refresh_catalog(void) {
-    if (catalog_is_fresh()) return 0;
-    if (sdlpopmod_download_paused()) return -1;
-    char *xml = scraper_download_mods_xml();
+static int save_catalog(char *xml) {
     ModMetadata *mods = NULL;
     int count = 0, result = -1;
     if (xml && scraper_parse_mods_xml(xml, &mods, &count) == 0 && count > 0) {
         char *now = util_iso8601_now();
-        if (now && db_upsert_mods(mods, count, now) == 0)
+        int playable = 0;
+        for (int i = 0; i < count; ++i) {
+            if (mods[i].pop_version != 1) continue;
+            if (!catalog_number(mods[i].id)) { playable = 0; break; }
+            playable = 1;
+        }
+        if (playable && now && db_upsert_mods(mods, count, now) == 0)
             result = db_set_setting("last_xml_fetch", now);
         free(now);
     }
     mod_metadata_array_free(mods, count);
     free(xml);
+    if (result == 0) ui_notify_auto_download(NULL);
     return result;
 }
 
-static int sync_pending(const char *dir) {
-    int retry = refresh_catalog() != 0;
+static void pause_downloads(void) {
+    char until[32];
+    snprintf(until, sizeof until, "%lld", (long long)time(NULL) + RETRY_SECONDS);
+    db_set_setting("download_retry_after", until);
+}
+
+static int refresh_catalog(void) {
+    if (db_get_mod_count() == 0) {
+        char *path = sdlpopmod_find_import("mods.xml");
+        long long size = path ? util_file_size(path) : 0;
+        char *xml = size > 0 && size <= 32 * 1024 * 1024 ? util_read_file(path, NULL) : NULL;
+        free(path);
+        if (xml && save_catalog(xml) == 0) return 0;
+    }
+    if (db_get_mod_count() > 0 && catalog_is_fresh()) return 0;
+    if (sdlpopmod_download_paused()) return -1;
+    int result = save_catalog(scraper_download_mods_xml());
+    if (result && db_get_mod_count() == 0 && !SDLPOPMOD_CANCELLED()) {
+        pause_downloads();
+        fprintf(stderr, "SDLPopMod: no playable catalog received. Open mods.xml in your browser from Custom Levels.\n");
+    }
+    return result;
+}
+
+static int sync_pending(const char *dir, int online) {
+    int retry = 0;
+    if (online || db_get_mod_count() == 0) retry = refresh_catalog() != 0;
     char **ids = NULL;
     int count = 0;
     if (db_query_pending_download_ids(&ids, &count) != 0) return -1;
@@ -297,17 +396,19 @@ static int sync_pending(const char *dir) {
         int local = download_mod(ids[i], dir, 0);
         if (local != NEEDS_DOWNLOAD) {
             if (local == 0) ui_notify_auto_download(NULL);
+            else retry = 1;
             free(ids[i]);
             ids[i] = NULL;
         }
     }
     for (int i = 0; i < count && !SDLPOPMOD_CANCELLED(); ++i) {
         if (!ids[i]) continue;
-        if (sdlpopmod_download_paused()) { retry = 1; break; }
+        if (!online || sdlpopmod_download_paused()) { retry = 1; break; }
         ui_notify_auto_download(ids[i]);
         int result = download_mod(ids[i], dir, 1);
         ui_notify_auto_download(NULL);
-        if (result == SCRAPER_RETRY_LATER) { retry = 1; break; }
+        if (result != 0) retry = 1;
+        if (result == SCRAPER_RETRY_LATER) break;
     }
     for (int i = 0; i < count; ++i) free(ids[i]);
     free(ids);
@@ -315,10 +416,13 @@ static int sync_pending(const char *dir) {
 }
 
 static int sync_and_download_thread_fn(void *data) {
-    while (!SDLPOPMOD_CANCELLED() && sync_pending(data) == SCRAPER_RETRY_LATER) {
-        time_t now = time(NULL), until = retry_after();
-        if (until <= now) until = now + RETRY_SECONDS;
-        while (!SDLPOPMOD_CANCELLED() && time(NULL) < until) SDL_Delay(250);
+    time_t next_request = 0;
+    while (!SDLPOPMOD_CANCELLED()) {
+        time_t now = time(NULL);
+        int online = now >= next_request && !sdlpopmod_download_paused();
+        if (sync_pending(data, online) != SCRAPER_RETRY_LATER) break;
+        if (online) next_request = time(NULL) + RETRY_SECONDS;
+        for (int i = 0; i < 32 && !SDLPOPMOD_CANCELLED(); ++i) SDL_Delay(250);
     }
     return 0;
 }
@@ -359,6 +463,22 @@ static int install_level(const char *mod_id, const char *data_dir, int allow_net
         if (remove(archive_path) != 0) goto cleanup;
         have_archive = 0;
     }
+    if (!have_archive && catalog_number(mod_id)) {
+        char name[16];
+        snprintf(name, sizeof name, "%s.zip", mod_id);
+        char *source = sdlpopmod_find_import(name);
+        if (source) {
+            char *stage = util_path_join(mod_dir, "archive.importing");
+            long long size = util_file_size(source);
+            if (stage && size > 0 && size <= SDLPOPMOD_MAX_ARCHIVE_TOTAL_UNCOMPRESSED &&
+                downloader_check_import(source) == 0 && util_copy_file(source, stage) == 0 &&
+                downloader_check_import(stage) == 0 &&
+                rename(stage, archive_path) == 0) have_archive = 1;
+            if (stage && !have_archive) remove(stage);
+            free(stage);
+            free(source);
+        }
+    }
     if (!have_archive) {
         if (!allow_network) {
             rc = NEEDS_DOWNLOAD;
@@ -371,10 +491,8 @@ static int install_level(const char *mod_id, const char *data_dir, int allow_net
         int transfer = scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL);
         if (transfer != 0) {
             if (transfer == SCRAPER_RETRY_LATER && !SDLPOPMOD_CANCELLED()) {
-                char until[32];
-                snprintf(until, sizeof until, "%lld", (long long)time(NULL) + RETRY_SECONDS);
-                db_set_setting("download_retry_after", until);
-                fprintf(stderr, "SDLPopMod: popot.org did not deliver the archive for %s; retrying in 15 minutes.\n", mod_id);
+                pause_downloads();
+                fprintf(stderr, "SDLPopMod: no ZIP received for %s. Automatic requests resume in 15 minutes. Browser downloads can be imported now.\n", mod_id);
             }
             rc = transfer;
             goto cleanup;
@@ -400,7 +518,7 @@ cleanup:
 }
 
 static int download_mod(const char *mod_id, const char *data_dir, int allow_network) {
-    if (!mod_id) return -1;
+    if (!catalog_number(mod_id)) return -1;
     lock_download();
     int result = install_level(mod_id, data_dir, allow_network);
     unlock_download();
@@ -431,6 +549,7 @@ void sdlpopmod_init(void)
     char *exe_dir;
 
     if (g_state.curl_ready) return;
+    scraper_reset_cancel();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) return;
     g_state.curl_ready = 1;
 #ifdef NATIVE_WORKER
@@ -476,6 +595,7 @@ void sdlpopmod_init(void)
         db_set_setting("selected_mod_id", g_state.active_mod_id);
     }
 
+    g_state.import_dir = browser_download_dir();
     g_state.initialized = 1;
     /* Spawn background thread to sync catalog and auto-download pending mods. */
     SDL_Thread *worker = SDL_CreateThread(sync_and_download_thread_fn, "sdlpopmod_sync", g_state.data_dir);
@@ -496,21 +616,19 @@ void sdlpopmod_shutdown(void) {
 #endif
     db_close();
     saves_close();
+    free(g_state.import_dir);
     free(g_state.ini_path);
     free(g_state.data_dir);
     memset(&g_state, 0, sizeof g_state);
     curl_global_cleanup();
 }
 
+static void activate_mod(char *selected);
+
 void sdlpopmod_open_mod_list(void)
 {
     UICallbacks  callbacks;
     char        *selected;
-    char        *mods_dir    = NULL;
-    char        *mod_dir     = NULL;
-    char        *played_at   = NULL;
-    char         levelset_name_buf[64];
-
     if (!g_state.initialized || !window_ || !renderer_) {
         return;
     }
@@ -526,6 +644,22 @@ void sdlpopmod_open_mod_list(void)
 
     selected = (char *)ui_run_native_menu();
     ui_shutdown();
+
+    activate_mod(selected);
+}
+
+void sdlpopmod_select_mod(const char *id)
+{
+    if (g_state.initialized && id) activate_mod(util_strdup(id));
+}
+
+static void activate_mod(char *selected)
+{
+    char        *mods_dir    = NULL;
+    char        *mod_dir     = NULL;
+    char        *played_at   = NULL;
+    char         levelset_name_buf[64];
+    int restart = 0;
 
     if (!selected) {
         return; /* Escape — no change */
@@ -553,11 +687,9 @@ void sdlpopmod_open_mod_list(void)
             db_set_setting("selected_mod_id", SDLPOPMOD_ORIGINAL_ID);
             g_state.active_mod_id[0] = '\0';
             apply_levelset_runtime_state_before_restart();
-            request_levelset_switch();
+            restart = 1;
         }
-        free(mods_dir);
-        free(selected);
-        return;
+        goto cleanup;
     }
 
     mod_dir     = util_path_join(mods_dir, selected);
@@ -589,13 +721,14 @@ void sdlpopmod_open_mod_list(void)
     db_set_setting("active_mod_id", selected);
     db_set_setting("selected_mod_id", selected);
     apply_levelset_runtime_state_before_restart();
-    request_levelset_switch();
+    restart = 1;
 
 cleanup:
     free(played_at);
     free(mods_dir);
     free(mod_dir);
     free(selected);
+    if (restart) request_levelset_switch(); /* The game restarts with longjmp. */
 }
 
 void sdlpopmod_on_return_to_menu(void)

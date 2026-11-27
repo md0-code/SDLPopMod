@@ -28,6 +28,7 @@ typedef struct {
     int pop_version;
     int creation_year;
     int levels_changed;
+    int n_screenshots;
     int altered_graphics;
     int altered_audio;
     int is_downloaded;

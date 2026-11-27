@@ -175,7 +175,7 @@ function Test-PrincePatchMarkers {
 }
 
 function Apply-PrincePatches {
-    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch', 'ini.patch')) {
+    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch', 'ini.patch', 'rumble.patch')) {
         $patchPath = Join-Path $patchDir $patchName
         git -C $PrinceDir apply --check $patchPath | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $patchName" }
@@ -276,9 +276,6 @@ function New-DistArchive {
     $iniFile = Join-Path $PrinceDir 'SDLPoP.ini'
 
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-    if (Test-Path $archivePath) {
-        Remove-Item -Force $archivePath
-    }
 
     try {
         New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
@@ -320,7 +317,11 @@ function New-DistArchive {
         Copy-Item (Join-Path $repoRoot 'docs/CHANGELOG.md') -Destination (Join-Path $packageRoot 'docs')
 
         Write-Host "Creating archive $archivePath ..."
-        Compress-Archive -Path $packageRoot -DestinationPath $archivePath -CompressionLevel Optimal
+        $newArchive = Join-Path $stagingRoot ($archiveBase + '.zip')
+        Compress-Archive -Path $packageRoot -DestinationPath $newArchive -CompressionLevel Optimal
+        Move-Item -LiteralPath $newArchive -Destination $archivePath -Force
+        Get-ChildItem -LiteralPath $DistDir -File -Filter 'SDLPopMod-*-windows-x64.zip' |
+            Where-Object Name -ne ($archiveBase + '.zip') | Remove-Item -Force
     }
     finally {
         if (Test-Path $stagingRoot) {
@@ -394,10 +395,5 @@ if (-not (Test-Path $princeExe)) {
 # ===========================================================================
 Write-Host ''
 Write-Host '=== Creating release archive ===' -ForegroundColor Cyan
-
-if ($doClean -and (Test-Path $DistDir)) {
-    Write-Host "Cleaning existing archive output directory: $DistDir"
-    Remove-Item -Recurse -Force $DistDir
-}
 
 New-DistArchive

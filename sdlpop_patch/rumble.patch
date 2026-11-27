@@ -1,0 +1,123 @@
+--- a/src/proto.h
++++ b/src/proto.h
+@@ -569,6 +569,7 @@
+ image_type*load_image(int index, dat_pal_type* palette);
+ void draw_image_transp(image_type* image,image_type* mask,int xpos,int ypos);
+ int set_joy_mode(void);
++void rumble_on_damage(void);
+ surface_type *make_offscreen_buffer(const rect_type* rect);
+ void free_surface(surface_type *surface);
+ void free_peel(peel_type *peel_ptr);
+--- a/src/seg003.c
++++ b/src/seg003.c
+@@ -767,17 +767,7 @@
+ 		do_flash(flash_color);
+ 		return 1;
+ 	} else if (hitp_delta < 0) {
+-		if (is_joyst_mode && enable_controller_rumble) {
+-			if (sdl_haptic != NULL) {
+-				SDL_HapticRumblePlay(sdl_haptic, 1.0, 100); // rumble at full strength for 100 milliseconds
+-#if SDL_VERSION_ATLEAST(2,0,9)
+-			} else if (sdl_controller_ != NULL) {
+-				SDL_GameControllerRumble(sdl_controller_, 0xFFFF, 0xFFFF, 100);
+-			} else {
+-				SDL_JoystickRumble(sdl_joystick_, 0xFFFF, 0xFFFF, 100);
+-#endif
+-			}
+-		}
++		if (is_joyst_mode && enable_controller_rumble) rumble_on_damage();
+ 		do_flash(color_12_brightred); // red
+ 		return 1;
+ 	}
+--- a/src/seg009.c
++++ b/src/seg009.c
+@@ -364,8 +364,36 @@
+ 	exit(exit_code);
+ }
+ 
++static SDL_JoystickID haptic_owner = -1;
++
++static void close_rumble_haptic(void) {
++	if (sdl_haptic) SDL_HapticClose(sdl_haptic);
++	sdl_haptic = NULL;
++	haptic_owner = -1;
++}
++
++void rumble_on_damage(void) {
++	SDL_Joystick *joy = sdl_controller_ ? SDL_GameControllerGetJoystick(sdl_controller_) : sdl_joystick_;
++	if (!joy) return;
++	SDL_JoystickID id = SDL_JoystickInstanceID(joy);
++	if (sdl_haptic && id != haptic_owner) close_rumble_haptic();
++
++#if SDL_VERSION_ATLEAST(2,0,9)
++	if (SDL_JoystickRumble(joy, 0xFFFF, 0xFFFF, 100) == 0) return;
++#endif
++	if (!sdl_haptic) {
++		if (!SDL_WasInit(SDL_INIT_HAPTIC) && SDL_InitSubSystem(SDL_INIT_HAPTIC) < 0) return;
++		sdl_haptic = SDL_HapticOpenFromJoystick(joy);
++		if (!sdl_haptic) return;
++		if (SDL_HapticRumbleInit(sdl_haptic) < 0) { close_rumble_haptic(); return; }
++		haptic_owner = id;
++	}
++	SDL_HapticRumblePlay(sdl_haptic, 1.0f, 100);
++}
++
+ // seg009:0C90
+ void restore_stuff() {
++	close_rumble_haptic();
+ 	SDL_Quit();
+ }
+ 
+@@ -999,13 +1027,6 @@
+ 			using_sdl_joystick_interface = 1;
+ 		}
+ 	}
+-	if (enable_controller_rumble && is_joyst_mode) {
+-		sdl_haptic = SDL_HapticOpen(0);
+-		SDL_HapticRumbleInit(sdl_haptic); // initialize the device for simple rumble
+-	} else {
+-		sdl_haptic = NULL;
+-	}
+-
+ 	is_keyboard_mode = !is_joyst_mode;
+ 	return is_joyst_mode;
+ }
+@@ -2588,12 +2609,6 @@
+ 		sdlperror("set_gr_mode: SDL_Init");
+ 		quit(1);
+ 	}
+-	if (enable_controller_rumble) {
+-		if (SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0) {
+-			printf("Warning: Haptic subsystem unavailable, ignoring enable_controller_rumble = true\n");
+-		}
+-	}
+-
+ 	//SDL_EnableUNICODE(1); //deprecated
+ 	Uint32 flags = 0;
+ 	if (!start_fullscreen) start_fullscreen = check_param("full") != NULL;
+@@ -3585,6 +3600,8 @@
+ 				break;
+ 			case SDL_CONTROLLERAXISMOTION:
+ 				if (event.caxis.axis < 6) {
++					if (abs(event.caxis.value) > joystick_threshold)
++						sdl_controller_ = SDL_GameControllerFromInstanceID(event.caxis.which);
+ 					joy_axis[event.caxis.axis] = event.caxis.value;
+ 					if (abs(event.caxis.value) > abs(joy_axis_max[event.caxis.axis]))
+ 						joy_axis_max[event.caxis.axis] = event.caxis.value;
+@@ -3606,6 +3623,7 @@
+ 				using_sdl_joystick_interface = 0;
+ 				break;
+ 			case SDL_CONTROLLERDEVICEREMOVED:
++				if (haptic_owner == event.cdevice.which) close_rumble_haptic();
+ 				if (sdl_controller_ == SDL_GameControllerFromInstanceID(event.cdevice.which)) {
+ 					sdl_controller_ = NULL;
+ 					is_joyst_mode = 0;
+@@ -3615,7 +3633,7 @@
+ 				break;
+ 			case SDL_CONTROLLERBUTTONDOWN:
+ 				//Make sure sdl_controller_ always points to the active controller
+-				sdl_controller_ = SDL_GameControllerFromInstanceID(event.cdevice.which);
++				sdl_controller_ = SDL_GameControllerFromInstanceID(event.cbutton.which);
+ #ifdef USE_AUTO_INPUT_MODE
+ 				if (!is_joyst_mode) {
+ 					is_joyst_mode = 1;
