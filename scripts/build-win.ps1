@@ -14,7 +14,7 @@
 
 .PARAMETER DistDir
         Output archive directory path, relative to the repo root.
-    Default: dist
+    Default: dist/releases
 
 .PARAMETER SdlpopmodBuildDir
     Directory that receives SDLPopMod.dll and runtime DLLs.
@@ -53,7 +53,7 @@ param(
     [ValidateSet('clean', 'rebuild', 'dist')]
     [string[]]$Mode = @(),
 
-    [string]$DistDir           = 'dist',
+    [string]$DistDir           = 'dist/releases',
     [string]$SdlpopmodBuildDir = 'build\vcpkg-debug',
     [string]$PrinceDir         = 'build\integrated-sdlpop\SDLPoP',
 
@@ -88,7 +88,6 @@ $presetName = if ($Configuration -eq 'Release') { 'vcpkg-release' } else { 'vcpk
 $patchDir = Join-Path $repoRoot 'sdlpop_patch'
 $sdlpopGitUrl = 'https://github.com/NagyD/SDLPoP.git'
 $sdlpopGitBranch = 'master'
-$sdlpopmodPackageRevision = '01'
 
 # ---------------------------------------------------------------------------
 # Helper: activate the VS developer environment in the current process.
@@ -263,47 +262,9 @@ function Build-IntegratedPrince {
     }
 }
 
-function Get-PackageVersion {
-    $versionSources = @(
-        @{
-            Path = Join-Path $PrinceDir 'src\config.h'
-            Pattern = '^\s*#define\s+SDLPOP_VERSION\s+"([^"]+)"'
-        },
-        @{
-            Path = Join-Path $PrinceDir 'src\CMakeLists.txt'
-            Pattern = '^\s*set\s*\(\s*SDLPoP_VERSION\s+"([^"]+)"\s*\)'
-        }
-    )
-
-    $versionText = $null
-    foreach ($source in $versionSources) {
-        if (-not (Test-Path $source.Path)) {
-            continue
-        }
-
-        $match = Select-String -Path $source.Path -Pattern $source.Pattern | Select-Object -First 1
-        if ($match) {
-            $versionText = $match.Matches[0].Groups[1].Value
-            break
-        }
-    }
-
-    if (-not $versionText) {
-        $searchedPaths = ($versionSources | ForEach-Object { $_.Path }) -join "`n  "
-        throw "Could not determine SDLPoP version. Checked:`n  $searchedPaths"
-    }
-
-    $sdlpopVersionDigits = ($versionText -replace '[^0-9]', '')
-    if (-not $sdlpopVersionDigits) {
-        throw "Could not normalize SDLPoP version from:`n  $versionText"
-    }
-
-    return ($sdlpopVersionDigits + '_' + $sdlpopmodPackageRevision)
-}
-
 function New-DistArchive {
-    $packageVersion = Get-PackageVersion
-    $archiveBase = "SDLPopMod-v$packageVersion-win"
+    $packageVersion = (Get-Content -Raw (Join-Path $repoRoot 'src/VERSION')).Trim()
+    $archiveBase = "SDLPopMod-$packageVersion-windows-x64"
     $archivePath = Join-Path $DistDir ($archiveBase + '.zip')
     $stagingRoot = Join-Path $repoRoot (Join-Path 'build' ('package-' + [guid]::NewGuid().ToString('N')))
     $packageRoot = Join-Path $stagingRoot $archiveBase
@@ -349,6 +310,10 @@ function New-DistArchive {
         }
 
         New-Item -ItemType Directory -Force -Path (Join-Path $packageRoot 'replays') | Out-Null
+
+        New-Item -ItemType Directory -Force -Path (Join-Path $packageRoot 'docs') | Out-Null
+        Copy-Item (Join-Path $repoRoot 'README.md') -Destination $packageRoot
+        Copy-Item (Join-Path $repoRoot 'docs/CHANGELOG.md') -Destination (Join-Path $packageRoot 'docs')
 
         Write-Host "Creating archive $archivePath ..."
         Compress-Archive -Path $packageRoot -DestinationPath $archivePath -CompressionLevel Optimal

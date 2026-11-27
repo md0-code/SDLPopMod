@@ -7,6 +7,7 @@
  * thread to sync the mod catalog from mods.xml.
  */
 void sdlpopmod_init(void);
+int sdlpopmod_download_paused(void);
 
 /*
  * Called from the patched pause-menu handler when the player selects

@@ -122,7 +122,7 @@ static char *powershell_quote(const char *value) {
     return quoted;
 }
 
-static int validate_archive_listing(const char *zip_path) {
+int downloader_check_archive(const char *zip_path) {
     FILE *fp = NULL;
     long long file_size;
     long long tail_size;
@@ -275,7 +275,7 @@ static int validate_archive_listing(const char *zip_path) {
     }
 
     fclose(fp);
-    return 0;
+    return file_count > 0 ? 0 : -1;
 }
 
 int downloader_is_safe_archive_path(const char *path) {
@@ -315,12 +315,11 @@ int downloader_extract(const char *zip_path, const char *dest_dir) {
     if (!zip_path || !dest_dir) {
         return -1;
     }
-    if (validate_archive_listing(zip_path) != 0) {
+    if (downloader_check_archive(zip_path) != 0) {
         return -1;
     }
 
-    util_remove_tree(dest_dir);
-    if (util_mkdir_p(dest_dir) != 0) {
+    if (util_remove_tree(dest_dir) != 0 || util_mkdir_p(dest_dir) != 0) {
         return -1;
     }
 
@@ -333,7 +332,7 @@ int downloader_extract(const char *zip_path, const char *dest_dir) {
         return -1;
     }
     snprintf(command, sizeof(command),
-             "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Expand-Archive -LiteralPath %s -DestinationPath %s -Force\"",
+             "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory(%s,%s)\"",
              quoted_zip, quoted_dest);
 #else
     quoted_zip = util_shell_quote(zip_path);

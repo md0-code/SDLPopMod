@@ -1,4 +1,5 @@
 #include "scraper.h"
+#include "downloader.h"
 #include "util.h"
 
 #include <curl/curl.h>
@@ -90,17 +91,6 @@ static CURL *scraper_init_curl(const char *url) {
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
     return curl;
-}
-
-static void scraper_sleep_millis(unsigned int millis) {
-#ifdef _WIN32
-    Sleep(millis);
-#else
-    struct timespec delay;
-    delay.tv_sec = (time_t)(millis / 1000u);
-    delay.tv_nsec = (long)((millis % 1000u) * 1000000u);
-    nanosleep(&delay, NULL);
-#endif
 }
 
 char *scraper_download_mods_xml(void) {
@@ -608,12 +598,21 @@ static size_t file_write_cb(void *contents, size_t size, size_t nmemb, void *use
     return fwrite(contents, size, nmemb, fp);
 }
 
-static int perform_download(const char *url, const char *dest_path, scraper_progress_cb progress_cb_fn, void *userdata, int resume) {
+/* An HTTP success can still be the site's browser-verification page. */
+static int is_web_page(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    int c;
+    do { c = fgetc(fp); } while (c != EOF && isspace((unsigned char)c));
+    fclose(fp);
+    return c == '<';
+}
+
+static int perform_download(const char *url, const char *dest_path, scraper_progress_cb progress_cb_fn, void *userdata) {
     CURL *curl;
     FILE *fp;
     char *parent;
     char *part_path = NULL;
-    long long resume_from = 0;
     DownloadContext ctx;
     int result = -1;
 
@@ -631,14 +630,7 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
     }
     free(parent);
 
-    if (resume) {
-        resume_from = util_file_size(part_path);
-        if (resume_from < 0) {
-            resume_from = 0;
-        }
-    }
-
-    fp = fopen(part_path, resume_from > 0 ? "ab" : "wb");
+    fp = fopen(part_path, "wb");
     if (!fp) {
         free(part_path);
         return -1;
@@ -647,6 +639,7 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
     curl = scraper_init_curl(url);
     if (!curl) {
         fclose(fp);
+        remove(part_path);
         free(part_path);
         return -1;
     }
@@ -662,23 +655,24 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
-    if (resume_from > 0) {
-        curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
-    }
-
-    if (curl_easy_perform(curl) == CURLE_OK) {
-        long response = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
-        if (response >= 200 && response < 300) {
-            fclose(fp);
-            fp = NULL;
+    CURLcode transfer = curl_easy_perform(curl);
+    long response = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+    if (transfer == CURLE_WRITE_ERROR) {
+        result = -1;
+    } else if (transfer != CURLE_OK || response == 403 || response == 429 || response >= 500) {
+        result = SCRAPER_RETRY_LATER;
+    } else if (response == 200) {
+        int closed = fclose(fp);
+        fp = NULL;
+        if (closed == 0 && downloader_check_archive(part_path) == 0) {
 #ifdef _WIN32
-            /* On Windows, rename() fails if the destination already exists. */
-            DeleteFileA(dest_path);
+            if (MoveFileExA(part_path, dest_path, MOVEFILE_REPLACE_EXISTING)) result = 0;
+#else
+            if (rename(part_path, dest_path) == 0) result = 0;
 #endif
-            if (rename(part_path, dest_path) == 0) {
-                result = 0;
-            }
+        } else if (closed == 0 && is_web_page(part_path)) {
+            result = SCRAPER_RETRY_LATER;
         }
     }
 
@@ -687,9 +681,6 @@ static int perform_download(const char *url, const char *dest_path, scraper_prog
     }
     curl_easy_cleanup(curl);
 
-    /* Always delete the .part file on failure: a leftover .part with non-ZIP
-     * content (e.g. an HTTP 404 error page) would corrupt the next resume
-     * attempt by appending real ZIP bytes after garbage content. */
     if (result != 0) {
         remove(part_path);
     }
@@ -704,6 +695,6 @@ int scraper_download_mod(const char *mod_id, const char *dest_path, scraper_prog
         return -1;
     }
     snprintf(url, sizeof(url), SDLPOPMOD_MOD_URL_FMT, mod_id);
-    return perform_download(url, dest_path, progress_cb_fn, userdata, 1);
+    return perform_download(url, dest_path, progress_cb_fn, userdata);
 }
 

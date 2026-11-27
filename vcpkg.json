@@ -1,7 +1,7 @@
 {
   "name": "sdlpopmod",
   "description": "SDLPopMod",
-  "version-string": "0.1.0",
+  "version-string": "0.1.1",
   "builtin-baseline": "4b77da7fed37817f124936239197833469f1b9a8",
   "dependencies": [
     "curl",

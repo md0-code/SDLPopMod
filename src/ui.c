@@ -52,7 +52,6 @@ typedef struct {
     char active_download_mod_id[32];
     char active_mod_id[32];
     char selected_mod_id[32];
-    char bg_auto_dl_id[64];       /* mod_id currently being auto-downloaded (background thread) */
     int download_result_set;  /* set under download_mutex; 1 after a MOD task completes */
     int download_failed;      /* set under download_mutex; 1 if last MOD task returned error */
 } UIState;
@@ -324,21 +323,25 @@ static void ui_set_status(const char *text) {
  * When NULL is passed the mod list is scheduled for refresh so newly
  * downloaded mods appear automatically.
  */
+/* This worker outlives the menu, so its notifications must outlive g_ui and its mutex. */
+static SDL_SpinLock auto_lock;
+static char auto_id[64];
+static int auto_refresh;
+
 void ui_notify_auto_download(const char *mod_id_or_null) {
-    if (g_ui.download_mutex) {
-        SDL_LockMutex(g_ui.download_mutex);
-    }
-    if (mod_id_or_null) {
-        snprintf(g_ui.bg_auto_dl_id, sizeof(g_ui.bg_auto_dl_id), "%s", mod_id_or_null);
-    } else {
-        g_ui.bg_auto_dl_id[0] = '\0';
-        if (g_ui.download_mutex) {
-            g_ui.download_refresh_needed = 1;
-        }
-    }
-    if (g_ui.download_mutex) {
-        SDL_UnlockMutex(g_ui.download_mutex);
-    }
+    SDL_AtomicLock(&auto_lock);
+    snprintf(auto_id, sizeof(auto_id), "%s", mod_id_or_null ? mod_id_or_null : "");
+    if (!mod_id_or_null) auto_refresh = 1;
+    SDL_AtomicUnlock(&auto_lock);
+}
+
+static int poll_auto_download(char *id, size_t capacity) {
+    SDL_AtomicLock(&auto_lock);
+    int refresh = auto_refresh;
+    auto_refresh = 0;
+    if (id) snprintf(id, capacity, "%s", auto_id);
+    SDL_AtomicUnlock(&auto_lock);
+    return refresh;
 }
 
 static int ui_is_original_entry(const DbModBrowseEntry *entry) {
@@ -1044,7 +1047,7 @@ const char *ui_run_browser(SDL_Window *window, SDL_Renderer *renderer) {
     g_ui.play_requested = 0;
     while (g_ui.running) {
         if (g_ui.download_mutex) {
-            int refresh = 0;
+            int refresh = poll_auto_download(NULL, 0);
             int result_set = 0;
             int last_failed = 0;
             SDL_LockMutex(g_ui.download_mutex);
@@ -1352,7 +1355,8 @@ static void ui_native_render(const char *dl_status) {
             snprintf(status_text, sizeof(status_text), "DOWNLOADING: %s", dl_status);
             show_text_with_color(&status_rect, halign_left, valign_top, status_text, color_14_brightyellow);
         } else {
-            show_text_with_color(&status_rect, halign_left,  valign_top, "nothing to download", color_8_darkgray);
+            const char *status = sdlpopmod_download_paused() ? "downloads paused" : "nothing to download";
+            show_text_with_color(&status_rect, halign_left, valign_top, status, color_8_darkgray);
             show_text_with_color(&status_rect, halign_right, valign_top, sort_label(g_ui.sort),   color_8_darkgray);
         }
     }
@@ -1392,7 +1396,7 @@ const char *ui_run_native_menu(void) {
 
         /* Poll background download completion and capture current status. */
         if (g_ui.download_mutex) {
-            int refresh = 0;
+            int refresh = poll_auto_download(dl_status, sizeof(dl_status));
             SDL_LockMutex(g_ui.download_mutex);
             if (g_ui.download_refresh_needed) {
                 g_ui.download_refresh_needed = 0;
@@ -1400,13 +1404,8 @@ const char *ui_run_native_menu(void) {
                 refresh = 1;
             }
             /* Capture the current downloading mod id (background or UI worker). */
-            if (g_ui.bg_auto_dl_id[0]) {
-                snprintf(dl_status, sizeof(dl_status), "%s", g_ui.bg_auto_dl_id);
-            } else if (g_ui.active_download_mod_id[0]) {
+            if (!dl_status[0])
                 snprintf(dl_status, sizeof(dl_status), "%s", g_ui.active_download_mod_id);
-            } else {
-                dl_status[0] = '\0';
-            }
             SDL_UnlockMutex(g_ui.download_mutex);
             if (refresh) {
                 ui_reload_mods();

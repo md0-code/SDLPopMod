@@ -16,7 +16,7 @@ Modes:
 
 Options:
     --dist-dir PATH               Archive output directory relative to repo root
-                                                                Default: dist
+                                                                Default: dist/releases
   --sdlpopmod-build-dir PATH    SDLPopMod build directory relative to repo root
                                 Default: build/default for Debug, build/release for Release
   --prince-dir PATH             Integrated SDLPoP checkout root relative to repo root
@@ -57,7 +57,7 @@ do_clean=false
 make_dist=false
 skip_patch=false
 configuration="Debug"
-dist_dir_rel="dist"
+dist_dir_rel="dist/releases"
 sdlpopmod_build_dir_rel=""
 prince_dir_rel="build/integrated-sdlpop/SDLPoP"
 
@@ -129,32 +129,6 @@ patch_dir="$(realpath_safe "$repo_root/sdlpop_patch")"
 sdlpop_git_url='https://github.com/NagyD/SDLPoP.git'
 sdlpop_git_branch='master'
 sdlpopmod_build_shared='ON'
-sdlpopmod_package_revision='01'
-
-extract_version_from_file() {
-    local file_path="$1"
-    local pattern="$2"
-
-    [[ -f "$file_path" ]] || return 0
-
-    sed -nE "s/${pattern}/\\1/p" "$file_path" | head -n 1
-}
-
-get_package_version() {
-    local version_text version_digits
-
-    version_text="$(extract_version_from_file "$prince_dir/src/config.h" '^[[:space:]]*#define[[:space:]]+SDLPOP_VERSION[[:space:]]+"([^"]+)"[[:space:]]*$')"
-    if [[ -z "$version_text" ]]; then
-        version_text="$(extract_version_from_file "$prince_dir/src/CMakeLists.txt" '^[[:space:]]*set[[:space:]]*\([[:space:]]*SDLPoP_VERSION[[:space:]]+"([^"]+)"[[:space:]]*\)[[:space:]]*$')"
-    fi
-    [[ -n "$version_text" ]] || die "Could not determine SDLPoP version from $prince_dir/src/config.h or $prince_dir/src/CMakeLists.txt"
-
-    version_digits="$(printf '%s' "$version_text" | tr -cd '0-9')"
-    [[ -n "$version_digits" ]] || die "Could not normalize SDLPoP version: $version_text"
-
-    printf '%s_%s\n' "$version_digits" "$sdlpopmod_package_revision"
-}
-
 if "$make_dist"; then
     sdlpopmod_build_shared='OFF'
 fi
@@ -250,9 +224,9 @@ build_integrated_prince() {
 create_dist_archive() {
     local package_version archive_base archive_name staging_root package_root
 
-    package_version="$(get_package_version)"
-    archive_base="SDLPopMod-v${package_version}-linux"
-    archive_name="${archive_base}.tgz"
+    package_version="$(tr -d '[:space:]' < "$repo_root/src/VERSION")"
+    archive_base="SDLPopMod-${package_version}-linux-x64"
+    archive_name="${archive_base}.tar.gz"
     staging_root="$(mktemp -d "$repo_root/.tmp-package-linux.XXXXXX")"
     package_root="$staging_root/$archive_base"
 
@@ -294,7 +268,9 @@ create_dist_archive() {
         printf 'warning: SDLPoP.ini not found at %s\n' "$prince_dir" >&2
     fi
 
-    mkdir -p "$package_root/replays"
+    mkdir -p "$package_root/replays" "$package_root/docs"
+    cp "$repo_root/README.md" "$package_root/"
+    cp "$repo_root/docs/CHANGELOG.md" "$package_root/docs/"
 
     printf 'Creating archive %s ...\n' "$dist_dir/$archive_name"
     tar -C "$staging_root" -czf "$dist_dir/$archive_name" "$archive_base"

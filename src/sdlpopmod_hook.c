@@ -44,6 +44,33 @@ typedef struct {
 } SDLPopModState;
 
 static SDLPopModState g_state;
+/* Manual downloads and the background worker share the same archive and extraction paths. */
+#ifdef _WIN32
+#include <windows.h>
+static SRWLOCK download_lock = SRWLOCK_INIT;
+static void lock_download(void) { AcquireSRWLockExclusive(&download_lock); }
+static void unlock_download(void) { ReleaseSRWLockExclusive(&download_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t download_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lock_download(void) { pthread_mutex_lock(&download_lock); }
+static void unlock_download(void) { pthread_mutex_unlock(&download_lock); }
+#endif
+enum { NEEDS_DOWNLOAD = 1, RETRY_SECONDS = 15 * 60 };
+#ifndef SDLPOPMOD_CANCELLED
+#define SDLPOPMOD_CANCELLED() 0
+#endif
+
+static time_t retry_after(void) {
+    char *value = db_get_setting("download_retry_after");
+    time_t until = value ? (time_t)strtoll(value, NULL, 10) : 0;
+    free(value);
+    return until;
+}
+
+int sdlpopmod_download_paused(void) {
+    return retry_after() > time(NULL);
+}
 
 static int sdlpopmod_parse_mod_id_from_levelset(const char *levelset, char out_mod_id[32])
 {
@@ -214,7 +241,7 @@ static void apply_levelset_runtime_state_before_restart(void)
  *   from the db_query_pending_download_ids result set.
  * ---------------------------------------------------------------------------*/
 
-static int download_mod(const char *mod_id, const char *data_dir);
+static int download_mod(const char *mod_id, const char *data_dir, int allow_network);
 
 /* Return 1 if the last XML fetch recorded in the DB is still within the
  * configured max-age window; 0 otherwise (includes first run). */
@@ -239,43 +266,57 @@ static int catalog_is_fresh(void) {
     return fresh;
 }
 
-static int sync_and_download_thread_fn(void *data)
-{
-    const char   *data_dir    = (const char *)data;
-    char         *xml         = NULL;
-    ModMetadata  *mods        = NULL;
-    int           count       = 0;
-    char         *fetched_at  = NULL;
-    char        **pending_ids = NULL;
-    int           pending_count = 0;
-    int           i;
-
-    /* Step 1: sync catalog (skip if recently fetched) */
-    if (!catalog_is_fresh()) {
-        xml = scraper_download_mods_xml();
-        if (xml && scraper_parse_mods_xml(xml, &mods, &count) == 0) {
-            fetched_at = util_iso8601_now();
-            if (fetched_at) {
-                db_upsert_mods(mods, count, fetched_at);
-                db_set_setting("last_xml_fetch", fetched_at);
-            }
-        }
+static int refresh_catalog(void) {
+    if (catalog_is_fresh()) return 0;
+    if (sdlpopmod_download_paused()) return -1;
+    char *xml = scraper_download_mods_xml();
+    ModMetadata *mods = NULL;
+    int count = 0, result = -1;
+    if (xml && scraper_parse_mods_xml(xml, &mods, &count) == 0 && count > 0) {
+        char *now = util_iso8601_now();
+        if (now && db_upsert_mods(mods, count, now) == 0)
+            result = db_set_setting("last_xml_fetch", now);
+        free(now);
     }
-
-    /* Step 2: download all pending mods, oldest-first */
-    if (db_query_pending_download_ids(&pending_ids, &pending_count) == 0) {
-        for (i = 0; i < pending_count; ++i) {
-            ui_notify_auto_download(pending_ids[i]);
-            download_mod(pending_ids[i], data_dir);
-            ui_notify_auto_download(NULL);  /* triggers list refresh */
-            free(pending_ids[i]);
-        }
-        free(pending_ids);
-    }
-
     mod_metadata_array_free(mods, count);
-    free(fetched_at);
     free(xml);
+    return result;
+}
+
+static int sync_pending(const char *dir) {
+    int retry = refresh_catalog() != 0;
+    char **ids = NULL;
+    int count = 0;
+    if (db_query_pending_download_ids(&ids, &count) != 0) return -1;
+
+    /* Recover local archives first, including sets supplied while the site was offline. */
+    for (int i = 0; i < count && !SDLPOPMOD_CANCELLED(); ++i) {
+        int local = download_mod(ids[i], dir, 0);
+        if (local != NEEDS_DOWNLOAD) {
+            if (local == 0) ui_notify_auto_download(NULL);
+            free(ids[i]);
+            ids[i] = NULL;
+        }
+    }
+    for (int i = 0; i < count && !SDLPOPMOD_CANCELLED(); ++i) {
+        if (!ids[i]) continue;
+        if (sdlpopmod_download_paused()) { retry = 1; break; }
+        ui_notify_auto_download(ids[i]);
+        int result = download_mod(ids[i], dir, 1);
+        ui_notify_auto_download(NULL);
+        if (result == SCRAPER_RETRY_LATER) { retry = 1; break; }
+    }
+    for (int i = 0; i < count; ++i) free(ids[i]);
+    free(ids);
+    return retry ? SCRAPER_RETRY_LATER : 0;
+}
+
+static int sync_and_download_thread_fn(void *data) {
+    while (!SDLPOPMOD_CANCELLED() && sync_pending(data) == SCRAPER_RETRY_LATER) {
+        time_t now = time(NULL), until = retry_after();
+        if (until <= now) until = now + RETRY_SECONDS;
+        while (!SDLPOPMOD_CANCELLED() && time(NULL) < until) SDL_Delay(250);
+    }
     return 0;
 }
 
@@ -289,7 +330,7 @@ static void download_progress_cb(const char *label, long long current,
     (void)label; (void)current; (void)total; (void)userdata;
 }
 
-static int download_mod(const char *mod_id, const char *data_dir)
+static int install_level(const char *mod_id, const char *data_dir, int allow_network)
 {
     char *mods_dir     = util_path_join(data_dir, "levels");
     char *mod_dir      = util_path_join(mods_dir, mod_id);
@@ -300,8 +341,7 @@ static int download_mod(const char *mod_id, const char *data_dir)
     int   have_archive = 0;
     int   rc = -1;
 
-    if (!mods_dir || !mod_dir || !archive_path || !extract_dir ||
-        util_mkdir_p(mod_dir) != 0) {
+    if (!mods_dir || !mod_dir || !archive_path || !extract_dir) {
         goto cleanup;
     }
 
@@ -312,22 +352,30 @@ static int download_mod(const char *mod_id, const char *data_dir)
 
     have_archive = util_file_exists(archive_path);
 
-    /* If the archive and extracted directory are both present from a prior run,
-     * skip re-downloading and re-extracting — just re-mark the mod as
-     * downloaded. This recovery path only runs for mods whose persisted state
-     * still says they are not downloaded. */
-    if (have_archive && util_file_exists(extract_dir)) {
-        downloaded_at = util_iso8601_now();
-        if (downloaded_at && db_mark_downloaded(mod_id, 2, downloaded_at, extract_dir) == 0) {
-            rc = 0;
-        }
-        goto cleanup;
+    if (have_archive && downloader_check_archive(archive_path) != 0) {
+        if (remove(archive_path) != 0) goto cleanup;
+        have_archive = 0;
     }
-
-    /* Reuse an existing archive when present. Only hit the network if the
-     * archive itself is missing. */
-    if (!have_archive && scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL) != 0) {
-        goto cleanup;
+    if (!have_archive) {
+        if (!allow_network) {
+            rc = NEEDS_DOWNLOAD;
+            goto cleanup;
+        }
+        if (sdlpopmod_download_paused()) {
+            rc = SCRAPER_RETRY_LATER;
+            goto cleanup;
+        }
+        int transfer = scraper_download_mod(mod_id, archive_path, download_progress_cb, NULL);
+        if (transfer != 0) {
+            if (transfer == SCRAPER_RETRY_LATER && !SDLPOPMOD_CANCELLED()) {
+                char until[32];
+                snprintf(until, sizeof until, "%lld", (long long)time(NULL) + RETRY_SECONDS);
+                db_set_setting("download_retry_after", until);
+                fprintf(stderr, "SDLPopMod: popot.org did not deliver the archive for %s; retrying in 15 minutes.\n", mod_id);
+            }
+            rc = transfer;
+            goto cleanup;
+        }
     }
 
     if (downloader_extract(archive_path, extract_dir) != 0) {
@@ -348,18 +396,27 @@ cleanup:
     return rc;
 }
 
+static int download_mod(const char *mod_id, const char *data_dir, int allow_network) {
+    if (!mod_id) return -1;
+    lock_download();
+    int result = install_level(mod_id, data_dir, allow_network);
+    unlock_download();
+    return result;
+}
+
 /* ---------------------------------------------------------------------------
  * UICallbacks adapters
  * ---------------------------------------------------------------------------*/
 
 static int cb_refresh_catalog(void *userdata)
 {
-    return sync_and_download_thread_fn(userdata);
+    (void)userdata;
+    return refresh_catalog();
 }
 
 static int cb_download_mod(const char *mod_id, void *userdata)
 {
-    return download_mod(mod_id, (const char *)userdata);
+    return download_mod(mod_id, (const char *)userdata, 1);
 }
 
 /* ---------------------------------------------------------------------------
@@ -416,7 +473,8 @@ void sdlpopmod_init(void)
     g_state.initialized = 1;
 
     /* Spawn background thread to sync catalog and auto-download pending mods. */
-    SDL_CreateThread(sync_and_download_thread_fn, "sdlpopmod_sync", g_state.data_dir);
+    SDL_Thread *worker = SDL_CreateThread(sync_and_download_thread_fn, "sdlpopmod_sync", g_state.data_dir);
+    if (worker) SDL_DetachThread(worker);
 }
 
 void sdlpopmod_open_mod_list(void)

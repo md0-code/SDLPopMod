@@ -21,6 +21,8 @@ The project is intended to integrate with an SDLPoP checkout and provide a smoot
 - SDL-based UI hook for browsing and selecting mods from inside the game
 - patch-based integration with an upstream SDLPoP checkout
 
+The downloader checks each ZIP before caching it. If popot.org returns a browser-verification page, downloads pause and retry after 15 minutes. To install a set obtained separately, place its ZIP at `levels/<catalog-id>/archive.zip` and start the game.
+
 ## License
 
 This project is licensed under the GNU General Public License v3.0 (GPL-3.0).
@@ -93,7 +95,7 @@ Default output directories:
 - Release build: `build/release`
 - integrated SDLPoP checkout: `build/integrated-sdlpop/SDLPoP`
 
-Release packaging creates archives in `dist/` by default.
+Release packaging creates archives in `dist/releases/` by default.
 
 These release archives are the same kind of distribution packages that can be published on GitHub Releases for download.
 
