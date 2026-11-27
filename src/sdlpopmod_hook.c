@@ -41,6 +41,7 @@ typedef struct {
     int   pending_levelset_switch;
     int   saves_swapped_in;   /* 1 when per-mod saves are in the active save dir */
     int   initialized;
+    int   curl_ready;
 } SDLPopModState;
 
 static SDLPopModState g_state;
@@ -58,7 +59,9 @@ static void unlock_download(void) { pthread_mutex_unlock(&download_lock); }
 #endif
 enum { NEEDS_DOWNLOAD = 1, RETRY_SECONDS = 15 * 60 };
 #ifndef SDLPOPMOD_CANCELLED
-#define SDLPOPMOD_CANCELLED() 0
+#define SDLPOPMOD_CANCELLED() scraper_cancelled()
+#define NATIVE_WORKER 1
+static SDL_Thread *sync_worker;
 #endif
 
 static time_t retry_after(void) {
@@ -427,9 +430,12 @@ void sdlpopmod_init(void)
 {
     char *exe_dir;
 
-    memset(&g_state, 0, sizeof(g_state));
-
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (g_state.curl_ready) return;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) return;
+    g_state.curl_ready = 1;
+#ifdef NATIVE_WORKER
+    if (atexit(sdlpopmod_shutdown) != 0) { sdlpopmod_shutdown(); return; }
+#endif
 
     g_state.data_dir = util_resolve_data_dir(NULL);
     if (!g_state.data_dir) {
@@ -471,10 +477,29 @@ void sdlpopmod_init(void)
     }
 
     g_state.initialized = 1;
-
     /* Spawn background thread to sync catalog and auto-download pending mods. */
     SDL_Thread *worker = SDL_CreateThread(sync_and_download_thread_fn, "sdlpopmod_sync", g_state.data_dir);
+#ifdef NATIVE_WORKER
+    sync_worker = worker;
+#else
     if (worker) SDL_DetachThread(worker);
+#endif
+}
+
+/* In a host the shim has already joined its workers before releasing the catalog. */
+void sdlpopmod_shutdown(void) {
+    if (!g_state.curl_ready) return;
+    scraper_cancel();
+#ifdef NATIVE_WORKER
+    if (sync_worker) SDL_WaitThread(sync_worker, NULL);
+    sync_worker = NULL;
+#endif
+    db_close();
+    saves_close();
+    free(g_state.ini_path);
+    free(g_state.data_dir);
+    memset(&g_state, 0, sizeof g_state);
+    curl_global_cleanup();
 }
 
 void sdlpopmod_open_mod_list(void)

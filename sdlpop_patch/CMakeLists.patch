@@ -167,7 +167,7 @@
  if (NOT(APPLE AND CREATE_BUNDLE))
      add_executable(prince ${SOURCE_FILES})
  else()
-@@ -115,26 +195,50 @@
+@@ -115,26 +195,53 @@
              ${CMAKE_SOURCE_DIR}/../SDLPoP.ini ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/prince.app/Contents/MacOS/SDLPoP.ini)
  endif()
  
@@ -235,5 +235,8 @@
 +endif()
 +
 +if(WIN32)
++    if(MSVC AND SDLPOPMOD_SOURCE_DIR)
++        target_sources(prince PRIVATE "${SDLPOPMOD_SOURCE_DIR}/windows.manifest")
++    endif()
 +    set_target_properties(prince PROPERTIES WIN32_EXECUTABLE TRUE)
  endif()

@@ -175,7 +175,7 @@ function Test-PrincePatchMarkers {
 }
 
 function Apply-PrincePatches {
-    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch')) {
+    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch', 'ini.patch')) {
         $patchPath = Join-Path $patchDir $patchName
         git -C $PrinceDir apply --check $patchPath | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $patchName" }
@@ -187,6 +187,10 @@ function Apply-PrincePatches {
 function Ensure-IntegratedPrinceSource {
     $princeParent = Split-Path -Parent $PrinceDir
     $gitDir = Join-Path $PrinceDir '.git'
+    if ($SkipPatch) {
+        if (-not (Test-Path -LiteralPath (Join-Path $PrinceDir 'src/CMakeLists.txt'))) { throw '-SkipPatch needs an existing prepared PrinceDir' }
+        return
+    }
 
     if (-not (Test-Path $princeParent)) {
         New-Item -ItemType Directory -Force -Path $princeParent | Out-Null

@@ -7,6 +7,7 @@
  * thread to sync the mod catalog from mods.xml.
  */
 void sdlpopmod_init(void);
+void sdlpopmod_shutdown(void);
 int sdlpopmod_download_paused(void);
 
 /*

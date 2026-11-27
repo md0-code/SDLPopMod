@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 (2026-11-27)
+
+- Windows portable folders can contain characters outside the system code page.
+- Building with the skip-patch option preserves the supplied game source tree.
+- Settings files load without a false end-of-file error.
+- Closing the game cancels the background downloader and waits for it to finish.
+- Failed catalog writes preserve the last saved catalog and do not mark failed downloads as installed.
+
 ## 0.1.1 (2026-11-27)
 
 - Custom level downloads recover invalid cached archives and retry when popot.org returns a verification page.

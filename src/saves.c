@@ -113,6 +113,15 @@ static int backup_slot_for_mod(const char *src_dir, const char *dst_dir,
     return rc;
 }
 
+void saves_close(void) {
+    free(g_levels_dir);
+    free(g_orig_backup_dir);
+    free(g_active_save_dir);
+    g_levels_dir = NULL;
+    g_orig_backup_dir = NULL;
+    g_active_save_dir = NULL;
+}
+
 int saves_init(const char *data_dir, const char *ini_path) {
     IniDoc *doc = NULL;
     const char *savefile_location = NULL;
@@ -124,12 +133,7 @@ int saves_init(const char *data_dir, const char *ini_path) {
         return -1;
     }
 
-    free(g_levels_dir);
-    free(g_orig_backup_dir);
-    free(g_active_save_dir);
-    g_levels_dir = NULL;
-    g_orig_backup_dir = NULL;
-    g_active_save_dir = NULL;
+    saves_close();
 
     doc = spm_ini_load(ini_path);
     ini_dir = util_parent_dir(ini_path);

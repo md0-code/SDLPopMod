@@ -9,9 +9,8 @@
  * file atomically (write to .tmp, then rename/MoveFileEx).
  *
  * Thread safety: a platform mutex guards every public function that
- * touches g_levels / g_settings.  db_open() is always called from the
- * main thread before any background threads are started, so
- * lock_init() is inherently single-threaded at first call.
+ * touches g_levels / g_settings. Open the store before starting workers and
+ * close it after they have joined.
  */
 
 #include "database.h"
@@ -28,14 +27,12 @@
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
-static CRITICAL_SECTION g_cs;
-static void lock_init(void)    { InitializeCriticalSection(&g_cs); }
-static void lock_acquire(void) { EnterCriticalSection(&g_cs); }
-static void lock_release(void) { LeaveCriticalSection(&g_cs); }
+static SRWLOCK g_cs = SRWLOCK_INIT;
+static void lock_acquire(void) { AcquireSRWLockExclusive(&g_cs); }
+static void lock_release(void) { ReleaseSRWLockExclusive(&g_cs); }
 #else
 #  include <pthread.h>
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void lock_init(void)    { (void)0; }
 static void lock_acquire(void) { pthread_mutex_lock(&g_mutex); }
 static void lock_release(void) { pthread_mutex_unlock(&g_mutex); }
 #endif
@@ -133,10 +130,12 @@ static JLevel *ensure_level(const char *id) {
         if (!nb) return NULL;
         g_levels = nb; g_levels_capacity = nc;
     }
-    lv = &g_levels[g_levels_count++];
+    lv = &g_levels[g_levels_count];
     memset(lv, 0, sizeof(*lv));
     lv->id = util_strdup(id);
-    return lv->id ? lv : NULL;
+    if (!lv->id) return NULL;
+    ++g_levels_count;
+    return lv;
 }
 
 /* -------------------------------------------------------------------------
@@ -212,6 +211,7 @@ static int parse_store(const char *xml, size_t len) {
     const char *cursor  = xml;
     const char *xml_end = xml + len;
     /* Parser state */
+    int root_seen = 0, root_closed = 0;
     int in_settings = 0, in_levels = 0;
     int in_level = 0, in_authors = 0, in_tags = 0;
     char child_elem[64]  = {0};
@@ -271,7 +271,8 @@ static int parse_store(const char *xml, size_t len) {
                     if (tag[0] == '/') {
                         /* --- Closing tag --- */
                         char *name = util_trim(tag + 1);
-                        if      (strcmp(name, "settings") == 0) { in_settings = 0; }
+                        if (strcmp(name, "sdlpopmod_db") == 0) root_closed = root_seen && !in_settings && !in_levels && !in_level;
+                        else if (strcmp(name, "settings") == 0) { in_settings = 0; }
                         else if (strcmp(name, "levels")   == 0) { in_levels   = 0; }
                         else if (strcmp(name, "level")    == 0) {
                             if (cur.id && cur.pop_version == 1) {
@@ -310,7 +311,8 @@ static int parse_store(const char *xml, size_t len) {
                         memcpy(name_buf, full, name_len);
                         name_buf[name_len] = '\0';
 
-                        if      (strcmp(name_buf, "settings") == 0) { in_settings = 1; }
+                        if (strcmp(name_buf, "sdlpopmod_db") == 0) { root_seen = 1; root_closed = sc; }
+                        else if (strcmp(name_buf, "settings") == 0) { in_settings = 1; }
                         else if (strcmp(name_buf, "levels")   == 0) { in_levels   = 1; }
                         else if (strcmp(name_buf, "level")    == 0 && !sc) {
                             char *av;
@@ -389,7 +391,7 @@ static int parse_store(const char *xml, size_t len) {
         }
     }
     jlevel_free(&cur);
-    return 0;
+    return root_closed ? 0 : -1;
 }
 
 /* -------------------------------------------------------------------------
@@ -534,17 +536,15 @@ static int flush_store(void) {
     tmp_path = (char *)malloc(strlen(g_store_path) + 5);
     if (!tmp_path) goto done;
     snprintf(tmp_path, strlen(g_store_path) + 5, "%s.tmp", g_store_path);
-    if (util_write_file(tmp_path, b.buf, b.used) != 0) goto done;
+    if (util_write_file(tmp_path, b.buf, b.used) != 0) { free(tmp_path); tmp_path = NULL; goto done; }
 #ifdef _WIN32
-    if (!MoveFileExA(tmp_path, g_store_path, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileA(g_store_path);
-        if (!MoveFileA(tmp_path, g_store_path)) goto done; /* both moves failed */
-    }
+    if (!MoveFileExA(tmp_path, g_store_path, MOVEFILE_REPLACE_EXISTING)) goto done;
 #else
     if (rename(tmp_path, g_store_path) != 0) goto done;
 #endif
     rc = 0;
 done:
+    if (rc != 0 && tmp_path) remove(tmp_path);
     free(b.buf); free(tmp_path); return rc;
 }
 
@@ -556,7 +556,6 @@ int db_open(const char *data_dir) {
     char *xml;
     char *store_dir;
     if (g_open) return 0;
-    lock_init();  /* safe: always called from main thread before threads start */
     if (!data_dir) return -1;
     if (util_mkdir_p(data_dir) != 0) return -1;
     free(g_store_path);
@@ -571,7 +570,9 @@ int db_open(const char *data_dir) {
     free(store_dir);
     if (util_file_exists(g_store_path)) {
         xml = util_read_file(g_store_path, NULL);
-        if (xml) { (void)parse_store(xml, strlen(xml)); free(xml); }
+        const int ok = xml && parse_store(xml, strlen(xml)) == 0;
+        free(xml);
+        if (!ok) { store_reset(); return -1; }
     }
     g_open = 1;
     return 0;
@@ -587,97 +588,110 @@ void db_close(void) {
 
 int db_migrate(void) { return 0; /* no-op: XML store has no versioned schema */ }
 
-int db_upsert_mods(const ModMetadata *mods, int count, const char *xml_fetched_at) {
-    int i, j;
-    if (!g_open || !mods) return -1;
-    lock_acquire();
-    for (i = 0; i < count; ++i) {
-        const ModMetadata *m = &mods[i];
-        JLevel *lv;
-        if (!m->id || m->pop_version != 1) continue;
-        lv = ensure_level(m->id);
-        if (!lv) { lock_release(); return -1; }
-        /* Preserve local state (is_downloaded, play_count, …).
-         * Overwrite catalog fields from the XML. */
-        free(lv->name);               lv->name = util_strdup(m->name ? m->name : "");
-        lv->pop_version   = m->pop_version;
-        lv->creation_year = m->creation_year;
-        free(lv->description);        lv->description = util_strdup(m->description ? m->description : "");
-        lv->starting_minutes = m->starting_minutes;
-        free(lv->cheat_code);         lv->cheat_code = util_strdup(m->cheat_code ? m->cheat_code : "");
-        lv->altered_graphics = m->altered_graphics;
-        lv->altered_audio    = m->altered_audio;
-        lv->levels_changed   = m->levels_changed;
-        lv->enjoyment_score  = m->enjoyment_score;
-        lv->difficulty_score = m->difficulty_score;
-        free(lv->s_executable_sdlpop);
-        lv->s_executable_sdlpop = util_strdup(m->s_executable_sdlpop ? m->s_executable_sdlpop : "");
-        free(lv->xml_fetched_at);
-        lv->xml_fetched_at = util_strdup(xml_fetched_at ? xml_fetched_at : "");
+static int catalog_level(JLevel *lv, const JLevel *old, const ModMetadata *m, const char *fetched) {
+    lv->id = util_strdup(m->id);
+    lv->name = util_strdup(m->name ? m->name : "");
+    lv->description = util_strdup(m->description ? m->description : "");
+    lv->cheat_code = util_strdup(m->cheat_code ? m->cheat_code : "");
+    lv->s_executable_sdlpop = util_strdup(m->s_executable_sdlpop ? m->s_executable_sdlpop : "");
+    lv->xml_fetched_at = util_strdup(fetched ? fetched : "");
+    if (!lv->id || !lv->name || !lv->description || !lv->cheat_code || !lv->s_executable_sdlpop || !lv->xml_fetched_at)
+        return 0;
+    lv->pop_version = m->pop_version;
+    lv->creation_year = m->creation_year;
+    lv->starting_minutes = m->starting_minutes;
+    lv->altered_graphics = m->altered_graphics;
+    lv->altered_audio = m->altered_audio;
+    lv->levels_changed = m->levels_changed;
+    lv->enjoyment_score = m->enjoyment_score;
+    lv->difficulty_score = m->difficulty_score;
+    lv->is_downloaded = old->is_downloaded;
+    lv->play_count = old->play_count;
+    if (old->downloaded_at && !(lv->downloaded_at = util_strdup(old->downloaded_at))) return 0;
+    if (old->extracted_path && !(lv->extracted_path = util_strdup(old->extracted_path))) return 0;
+    if (old->last_played_at && !(lv->last_played_at = util_strdup(old->last_played_at))) return 0;
+    if (m->authors_count) {
+        lv->authors = calloc((size_t)m->authors_count, sizeof *lv->authors);
+        if (!lv->authors) return 0;
+    }
+    for (int j = 0; j < m->authors_count; ++j) {
+        lv->authors[j].id = m->authors[j].author_id;
+        lv->authors[j].type = m->authors[j].author_type;
+        lv->authors[j].name = util_strdup(m->authors[j].author_name ? m->authors[j].author_name : "");
+        if (!lv->authors[j].name) return 0;
+        ++lv->authors_count;
+    }
+    if (m->tags_count) {
+        lv->tags = calloc((size_t)m->tags_count, sizeof *lv->tags);
+        if (!lv->tags) return 0;
+    }
+    for (int j = 0; j < m->tags_count; ++j) {
+        lv->tags[j].id = m->tags[j].tag_id;
+        lv->tags[j].name = util_strdup(m->tags[j].tag_name ? m->tags[j].tag_name : "");
+        if (!lv->tags[j].name) return 0;
+        ++lv->tags_count;
+    }
+    return 1;
+}
 
-        jauthors_free(lv->authors, lv->authors_count);
-        lv->authors = NULL; lv->authors_count = 0;
-        if (m->authors_count > 0) {
-            lv->authors = (JAuthor *)malloc((size_t)m->authors_count * sizeof(JAuthor));
-            if (lv->authors) {
-                for (j = 0; j < m->authors_count; ++j) {
-                    lv->authors[j].id   = m->authors[j].author_id;
-                    lv->authors[j].name = util_strdup(m->authors[j].author_name ? m->authors[j].author_name : "");
-                    lv->authors[j].type = m->authors[j].author_type;
-                }
-                lv->authors_count = m->authors_count;
-            }
-        }
-        jtags_free(lv->tags, lv->tags_count);
-        lv->tags = NULL; lv->tags_count = 0;
-        if (m->tags_count > 0) {
-            lv->tags = (JTag *)malloc((size_t)m->tags_count * sizeof(JTag));
-            if (lv->tags) {
-                for (j = 0; j < m->tags_count; ++j) {
-                    lv->tags[j].id   = m->tags[j].tag_id;
-                    lv->tags[j].name = util_strdup(m->tags[j].tag_name ? m->tags[j].tag_name : "");
-                }
-                lv->tags_count = m->tags_count;
-            }
+int db_upsert_mods(const ModMetadata *mods, int count, const char *xml_fetched_at) {
+    if (!g_open || !mods || count < 0) return -1;
+    struct change { int index; JLevel old; };
+    struct change *changes = calloc((size_t)(count ? count : 1), sizeof *changes);
+    if (!changes) return -1;
+    int used = 0, ok = 1;
+    lock_acquire();
+    const int original_count = g_levels_count;
+    for (int i = 0; i < count && ok; ++i) {
+        const ModMetadata *m = &mods[i];
+        if (!m->id || m->pop_version != 1) continue;
+        JLevel *lv = ensure_level(m->id);
+        if (!lv) { ok = 0; break; }
+        struct change *change = &changes[used++];
+        change->index = (int)(lv - g_levels);
+        change->old = *lv;
+        memset(lv, 0, sizeof *lv);
+        ok = catalog_level(lv, &change->old, m, xml_fetched_at);
+    }
+    ok = ok && flush_store() == 0;
+    while (used) {
+        struct change *change = &changes[--used];
+        if (ok) jlevel_free(&change->old);
+        else {
+            jlevel_free(&g_levels[change->index]);
+            g_levels[change->index] = change->old;
         }
     }
-    if (flush_store() != 0) {
-        lock_release();
-        return -1;
-    }
+    if (!ok) while (g_levels_count > original_count) jlevel_free(&g_levels[--g_levels_count]);
     lock_release();
-    return 0;
+    free(changes);
+    return ok ? 0 : -1;
 }
 
 int db_set_setting(const char *key, const char *value) {
     int i;
     if (!g_open || !key) return -1;
     lock_acquire();
-    for (i = 0; i < g_settings_count; ++i) {
-        if (strcmp(g_settings[i].key, key) == 0) {
-            free(g_settings[i].value);
-            g_settings[i].value = value ? util_strdup(value) : NULL;
-            if (flush_store() != 0) {
-                lock_release();
-                return -1;
+    for (i = 0; i < g_settings_count && strcmp(g_settings[i].key, key); ++i) {}
+    const int added = i == g_settings_count;
+    int ok = 0;
+    if (i < MAX_SETTINGS) {
+        JSetting next = {added ? util_strdup(key) : g_settings[i].key, value ? util_strdup(value) : NULL};
+        if (next.key && (!value || next.value)) {
+            JSetting previous = added ? (JSetting){0} : g_settings[i];
+            g_settings[i] = next;
+            if (added) ++g_settings_count;
+            ok = flush_store() == 0;
+            if (ok) free(previous.value);
+            else {
+                if (added) --g_settings_count;
+                g_settings[i] = previous;
             }
-            lock_release();
-            return 0;
         }
-    }
-    if (g_settings_count < MAX_SETTINGS) {
-        g_settings[g_settings_count].key   = util_strdup(key);
-        g_settings[g_settings_count].value = value ? util_strdup(value) : NULL;
-        ++g_settings_count;
-        if (flush_store() != 0) {
-            lock_release();
-            return -1;
-        }
-        lock_release();
-        return 0;
+        if (!ok) { if (added) free(next.key); free(next.value); }
     }
     lock_release();
-    return -1;
+    return ok ? 0 : -1;
 }
 
 char *db_get_setting(const char *key) {
@@ -968,17 +982,21 @@ int db_mark_downloaded(const char *mod_id, int is_downloaded,
     lock_acquire();
     lv = find_level(mod_id);
     if (!lv) { lock_release(); return -1; }
-    lv->is_downloaded = is_downloaded;
-    free(lv->downloaded_at);
-    free(lv->extracted_path);
-    lv->downloaded_at  = downloaded_at  ? util_strdup(downloaded_at)  : NULL;
-    lv->extracted_path = extracted_path ? util_strdup(extracted_path) : NULL;
-    if (flush_store() != 0) {
-        lock_release();
-        return -1;
+    char *date = downloaded_at ? util_strdup(downloaded_at) : NULL;
+    char *path = extracted_path ? util_strdup(extracted_path) : NULL;
+    int ok = 0;
+    if ((!downloaded_at || date) && (!extracted_path || path)) {
+        const JLevel before = *lv;
+        lv->is_downloaded = is_downloaded;
+        lv->downloaded_at = date;
+        lv->extracted_path = path;
+        ok = flush_store() == 0;
+        if (ok) { free(before.downloaded_at); free(before.extracted_path); }
+        else *lv = before;
     }
+    if (!ok) { free(date); free(path); }
     lock_release();
-    return 0;
+    return ok ? 0 : -1;
 }
 
 int db_record_mod_played(const char *mod_id, const char *played_at) {
@@ -987,15 +1005,18 @@ int db_record_mod_played(const char *mod_id, const char *played_at) {
     lock_acquire();
     lv = find_level(mod_id);
     if (!lv) { lock_release(); return -1; }
-    lv->play_count++;
-    free(lv->last_played_at);
-    lv->last_played_at = played_at ? util_strdup(played_at) : NULL;
-    if (flush_store() != 0) {
-        lock_release();
-        return -1;
+    char *date = played_at ? util_strdup(played_at) : NULL;
+    char *previous = lv->last_played_at;
+    int ok = 0;
+    if (!played_at || date) {
+        ++lv->play_count;
+        lv->last_played_at = date;
+        ok = flush_store() == 0;
+        if (ok) free(previous);
+        else { --lv->play_count; lv->last_played_at = previous; free(date); }
     }
     lock_release();
-    return 0;
+    return ok ? 0 : -1;
 }
 
 int db_query_pending_download_ids(char ***out_ids, int *out_count) {

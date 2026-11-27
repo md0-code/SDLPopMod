@@ -14,6 +14,14 @@
 
 #ifdef _WIN32
 #include <windows.h>
+static LONG stopping;
+void scraper_cancel(void) { InterlockedExchange(&stopping, 1); }
+int scraper_cancelled(void) { return InterlockedCompareExchange(&stopping, 0, 0) != 0; }
+#else
+#include <stdatomic.h>
+static atomic_int stopping;
+void scraper_cancel(void) { atomic_store(&stopping, 1); }
+int scraper_cancelled(void) { return atomic_load(&stopping); }
 #endif
 
 #define SDLPOPMOD_USER_AGENT "sdlpopmod/1.0 (SDLPoP mod manager)"
@@ -66,7 +74,8 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl
     (void)ultotal;
     (void)ulnow;
 
-    if (ctx->progress_cb) {
+    if (scraper_cancelled()) return 1;
+    if (ctx && ctx->progress_cb) {
         ctx->progress_cb("download", (long long)dlnow, (long long)dltotal, ctx->progress_userdata);
     }
     return 0;
@@ -87,6 +96,9 @@ static CURL *scraper_init_curl(const char *url) {
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)NULL);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);

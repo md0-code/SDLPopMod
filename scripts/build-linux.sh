@@ -156,7 +156,7 @@ test_prince_patch_markers() {
 apply_prince_patches() {
     local patch_name patch_path
 
-    for patch_name in CMakeLists.patch menu.patch init.patch; do
+    for patch_name in CMakeLists.patch menu.patch init.patch ini.patch; do
         patch_path="$patch_dir/$patch_name"
         git -C "$prince_dir" apply --check "$patch_path" >/dev/null
         git -C "$prince_dir" apply "$patch_path"
@@ -168,6 +168,10 @@ ensure_integrated_prince_source() {
 
     prince_parent="$(dirname -- "$prince_dir")"
     git_dir="$prince_dir/.git"
+    if "$skip_patch"; then
+        [[ -f "$prince_dir/src/CMakeLists.txt" ]] || die "--skip-patch needs an existing prepared PrinceDir"
+        return
+    fi
 
     mkdir -p "$prince_parent"
 
