@@ -12,7 +12,7 @@ typedef struct {
 
 int ui_init(SDL_Window *window, SDL_Renderer *renderer, const UICallbacks *callbacks);
 const char *ui_run_browser(SDL_Window *window, SDL_Renderer *renderer);
-const char *ui_run_native_menu(void);
+const char *ui_run_native_menu(int *regenerated);
 void ui_notify_auto_download(const char *mod_id_or_null);
 size_t ui_catalog_text(char *out, size_t capacity);
 void ui_close_catalog(void);

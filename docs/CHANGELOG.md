@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-06)
+
+- Generate and replay single levels in four difficulties and twelve-level campaigns.
+- Custom Levels shows the active set and provides scrollable catalog details with tags, rating and changed-level counts.
+- Nested level sets can store quicksaves and regular saves in their own folders.
+
 ## 0.2.1 (2026-11-27)
 
 - Download opens the selected ZIP in the default browser automatically when PoPOT sends its browser check. Completed files install from Downloads.

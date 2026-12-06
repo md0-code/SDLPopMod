@@ -39,6 +39,7 @@ typedef struct {
     char *ini_path;
     char *import_dir;
     char  active_mod_id[32];
+    int   regenerated;
     int   pending_levelset_switch;
     int   saves_swapped_in;   /* 1 when per-mod saves are in the active save dir */
     int   initialized;
@@ -222,8 +223,11 @@ static int set_levelset(const char *ini_path, const char *mods_dir,
 static void request_levelset_switch(void)
 {
 #if !defined(SDLPOPMOD_HOOK_PREVIEW)
-    g_state.pending_levelset_switch = 1;
     start_level = -1;
+#ifndef SDLPOPMOD_EXTERNAL_MENU
+    if (!strcmp(g_state.active_mod_id, "generated-level")) start_level = 2;
+#endif
+    g_state.pending_levelset_switch = start_level < 0;
     if (is_menu_shown) {
         menu_was_closed();
     }
@@ -658,7 +662,8 @@ void sdlpopmod_open_mod_list(void)
         return;
     }
 
-    selected = (char *)ui_run_native_menu();
+    g_state.regenerated = 0;
+    selected = (char *)ui_run_native_menu(&g_state.regenerated);
     ui_shutdown();
 
     activate_mod(selected);
@@ -738,6 +743,13 @@ static void activate_mod(char *selected)
     db_set_setting("active_mod_id", selected);
     db_set_setting("selected_mod_id", selected);
     apply_levelset_runtime_state_before_restart();
+#if !defined(SDLPOPMOD_HOOK_PREVIEW) && !defined(SDLPOPMOD_EXTERNAL_MENU)
+    if (g_state.regenerated && use_custom_levelset && !strcmp(levelset_name, levelset_name_buf)) {
+        char path[POP_MAX_PATH];
+        remove(get_writable_file_path(path, sizeof path, "PRINCE.SAV"));
+        remove(get_writable_file_path(path, sizeof path, "QUICKSAVE.SAV"));
+    }
+#endif
     restart = 1;
 
 cleanup:

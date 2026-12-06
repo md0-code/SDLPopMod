@@ -1,0 +1,21 @@
+--- a/src/seg000.c
++++ b/src/seg000.c
+@@ -21,6 +21,7 @@
+ #include "common.h"
+ #ifdef SDLPOPMOD_ENABLED
+ #include "sdlpopmod_hook.h"
++#include "util.h"
+ #endif
+ #include <setjmp.h>
+ #define _USE_MATH_DEFINES
+@@ -2510,7 +2511,9 @@
+ 		if (use_custom_levelset) {
+ 			// First create the directory...
+ 			snprintf_check(custom_path_buffer, max_len, "%s/%s", save_path, levelset_name);
+-#if defined WIN32 || _WIN32 || WIN64 || _WIN64
++#ifdef SDLPOPMOD_ENABLED
++			util_mkdir_p(custom_path_buffer);
++#elif defined WIN32 || _WIN32 || WIN64 || _WIN64
+ 			mkdir (custom_path_buffer);
+ #else
+ 			mkdir (custom_path_buffer, 0700);

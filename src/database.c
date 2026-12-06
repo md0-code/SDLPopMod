@@ -886,7 +886,7 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
         memcpy(snapshot, g_levels, (size_t)g_levels_count * sizeof(JLevel));
         snap_count = g_levels_count;
     }
-    lock_release();
+    /* The sorted records borrow catalog strings until the browse entries own copies. */
 
     if (snap_count > 0) {
         g_sort_for_cmp = query->sort;
@@ -915,7 +915,7 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
         if (count == capacity) {
             int nc = capacity == 0 ? 32 : capacity * 2;
             DbModBrowseEntry *ne = (DbModBrowseEntry *)realloc(entries, (size_t)nc * sizeof(*ne));
-            if (!ne) { db_free_browse_entries(entries, count); free(snapshot); return -1; }
+            if (!ne) { db_free_browse_entries(entries, count); free(snapshot); lock_release(); return -1; }
             entries = ne; capacity = nc;
         }
 
@@ -944,6 +944,7 @@ int db_query_mods(const DbModQuery *query, DbModBrowseEntry **out_entries, int *
         ++count;
     }
 
+    lock_release();
     free(snapshot);
     *out_entries = entries;
     *out_count   = count;

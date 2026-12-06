@@ -54,7 +54,7 @@ param(
     [string[]]$Mode = @(),
 
     [string]$DistDir           = 'dist/releases',
-    [string]$SdlpopmodBuildDir = 'build\vcpkg-debug',
+    [string]$SdlpopmodBuildDir,
     [string]$PrinceDir         = 'build\integrated-sdlpop\SDLPoP',
 
     [ValidateSet('Debug', 'Release')]
@@ -81,13 +81,14 @@ foreach ($item in $Mode) {
 
 # Resolve all paths to absolute
 $DistDir           = Join-Path $repoRoot $DistDir
+if (!$SdlpopmodBuildDir) { $SdlpopmodBuildDir = "build\vcpkg-$($Configuration.ToLowerInvariant())" }
 $SdlpopmodBuildDir = Join-Path $repoRoot $SdlpopmodBuildDir
 $PrinceDir         = Join-Path $repoRoot $PrinceDir
 
 $presetName = if ($Configuration -eq 'Release') { 'vcpkg-release' } else { 'vcpkg-debug' }
 $patchDir = Join-Path $repoRoot 'sdlpop_patch'
 $sdlpopGitUrl = 'https://github.com/NagyD/SDLPoP.git'
-$sdlpopGitBranch = 'master'
+$sdlpopGitRevision = '3c5add5fb7f83d4ceb542823ab66d00146c4271b'
 
 # ---------------------------------------------------------------------------
 # Helper: activate the VS developer environment in the current process.
@@ -175,7 +176,7 @@ function Test-PrincePatchMarkers {
 }
 
 function Apply-PrincePatches {
-    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch', 'ini.patch', 'rumble.patch')) {
+    foreach ($patchName in @('CMakeLists.patch', 'menu.patch', 'init.patch', 'ini.patch', 'rumble.patch', 'left_level_edge.patch', 'save_folder.patch')) {
         $patchPath = Join-Path $patchDir $patchName
         git -C $PrinceDir apply --check $patchPath | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $patchName" }
@@ -198,9 +199,8 @@ function Ensure-IntegratedPrinceSource {
 
     if (-not (Test-Path $PrinceDir)) {
         Write-Host "Cloning SDLPoP from $sdlpopGitUrl ..."
-        & git clone --branch $sdlpopGitBranch --depth 1 $sdlpopGitUrl $PrinceDir
+        & git clone --no-checkout --depth 1 $sdlpopGitUrl $PrinceDir
         if ($LASTEXITCODE -ne 0) { throw 'Failed to clone SDLPoP.' }
-        return
     }
 
     if (-not (Test-Path $gitDir)) {
@@ -208,10 +208,10 @@ function Ensure-IntegratedPrinceSource {
     }
 
     Write-Host 'Refreshing SDLPoP checkout ...'
-    & git -C $PrinceDir fetch --depth 1 origin $sdlpopGitBranch
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to fetch latest SDLPoP sources.' }
+    & git -C $PrinceDir fetch --depth 1 origin $sdlpopGitRevision
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to fetch pinned SDLPoP sources.' }
 
-    & git -C $PrinceDir reset --hard ("origin/" + $sdlpopGitBranch)
+    & git -C $PrinceDir reset --hard FETCH_HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Failed to reset SDLPoP checkout to upstream.' }
 
     & git -C $PrinceDir clean -fd
@@ -357,10 +357,10 @@ Write-Host "=== Building sdlpopmod ($presetName) ===" -ForegroundColor Cyan
 
 Push-Location $repoRoot
 try {
-    & cmake --preset $presetName
+    & cmake --preset $presetName -B $SdlpopmodBuildDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & cmake --build --preset "build-$presetName"
+    & cmake --build $SdlpopmodBuildDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally { Pop-Location }

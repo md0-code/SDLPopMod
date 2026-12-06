@@ -1,0 +1,8 @@
+foreach(unit popgen pyrand plan rooms build validate)
+    list(APPEND SOURCE_FILES "${CMAKE_CURRENT_LIST_DIR}/${unit}.c")
+endforeach()
+list(APPEND SOURCE_FILES "${SDLPOPMOD_SOURCE_DIR}/generated_sets.c")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../SDLPoP.ini" default_ini HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," default_ini "${default_ini}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/popgen_ini.h" "static const char default_ini[]={${default_ini}0};\n")
+include_directories("${CMAKE_CURRENT_BINARY_DIR}")

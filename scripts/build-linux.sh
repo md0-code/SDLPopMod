@@ -127,7 +127,7 @@ sdlpopmod_build_dir="$(realpath_safe "$repo_root/$sdlpopmod_build_dir_rel")"
 prince_dir="$(realpath_safe "$repo_root/$prince_dir_rel")"
 patch_dir="$(realpath_safe "$repo_root/sdlpop_patch")"
 sdlpop_git_url='https://github.com/NagyD/SDLPoP.git'
-sdlpop_git_branch='master'
+sdlpop_git_revision='3c5add5fb7f83d4ceb542823ab66d00146c4271b'
 sdlpopmod_build_shared='ON'
 if "$make_dist"; then
     sdlpopmod_build_shared='OFF'
@@ -156,7 +156,7 @@ test_prince_patch_markers() {
 apply_prince_patches() {
     local patch_name patch_path
 
-    for patch_name in CMakeLists.patch menu.patch init.patch ini.patch rumble.patch; do
+    for patch_name in CMakeLists.patch menu.patch init.patch ini.patch rumble.patch left_level_edge.patch save_folder.patch; do
         patch_path="$patch_dir/$patch_name"
         git -C "$prince_dir" apply --check "$patch_path" >/dev/null
         git -C "$prince_dir" apply "$patch_path"
@@ -177,15 +177,14 @@ ensure_integrated_prince_source() {
 
     if [[ ! -d "$prince_dir" ]]; then
         printf 'Cloning SDLPoP from %s ...\n' "$sdlpop_git_url"
-        git clone --branch "$sdlpop_git_branch" --depth 1 "$sdlpop_git_url" "$prince_dir"
-        return
+        git clone --no-checkout --depth 1 "$sdlpop_git_url" "$prince_dir"
     fi
 
     [[ -d "$git_dir" ]] || die "PrinceDir exists but is not a git checkout: $prince_dir"
 
     printf 'Refreshing SDLPoP checkout ...\n'
-    git -C "$prince_dir" fetch --depth 1 origin "$sdlpop_git_branch"
-    git -C "$prince_dir" reset --hard "origin/$sdlpop_git_branch"
+    git -C "$prince_dir" fetch --depth 1 origin "$sdlpop_git_revision"
+    git -C "$prince_dir" reset --hard FETCH_HEAD
     git -C "$prince_dir" clean -fd
 }
 

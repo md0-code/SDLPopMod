@@ -1,0 +1,15 @@
+diff --git a/src/seg008.c b/src/seg008.c
+index aabdb34..4a8a988 100644
+--- a/src/seg008.c
++++ b/src/seg008.c
+@@ -384,7 +384,9 @@ void load_rowbelow() {
+ 	}
+ 	get_room_address(room_left);
+ 	// wall at left of level
+-	get_tile_to_draw(room_left, 9, row_below, &row_below_left_[0].tiletype, &row_below_left_[0].modifier, tiles_20_wall);
++	// Honor the configured edge here too. A hard-coded wall leaves its
++	// top-right fragment in empty rooms and at unlinked upper boundaries.
++	get_tile_to_draw(room_left, 9, row_below, &row_below_left_[0].tiletype, &row_below_left_[0].modifier, custom->drawn_tile_left_level_edge);
+ 	get_room_address(drawn_room);
+ }
+ 

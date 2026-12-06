@@ -21,11 +21,11 @@ The project is intended to integrate with an SDLPoP checkout and provide a smoot
 - SDL-based UI hook for browsing and selecting mods from inside the game
 - patch-based integration with an upstream SDLPoP checkout
 
-In Custom Levels, press **F3** to search, **Left/Right** to sort, **Tab** to filter installed sets, and **F2** for screenshots. **Enter** plays or downloads the selected set.
+Open **Custom Levels** from the pause menu. **Generate a level** starts a new level at level 2, using the selected difficulty (easy, normal, hard or expert). **Generate a campaign** starts a twelve-level campaign from the title, progressing from easy to expert. Each replaces the previous set and its saves in its own slot. Return to this menu to replay either set or select **Original game**.
 
-Select a missing set and press **Enter** to download it. If PoPOT serves its browser check, SDLPopMod opens the selected ZIP in your default browser automatically. With the browser configured to save downloads automatically, the level installs as soon as the running game picks it up. The game checks Downloads every eight seconds. A collection of numbered ZIPs can also be installed by setting `SDLPOPMOD_IMPORT_DIR` before launch.
+Choose **Browse catalog** to search with **F3**, sort with **Left/Right**, or filter installed sets with **Tab**. **Enter** opens a set's details. Scroll with **Up/Down**, use **F2** for screenshots, or press **Enter** again to install or play.
 
-**O** opens the selected download directly. In an empty catalog it opens `mods.xml`, and in a screenshot preview it opens the PNG. Keep the original filenames when saving these files.
+When PoPOT asks for browser verification, automatic requests pause for 15 minutes. Choosing **Download** (Enter in a missing set's details) opens that ZIP in your browser. **O** opens the selected ZIP, the PNG in a screenshot preview, or `mods.xml` in an empty catalog. Keep the original filename in Downloads. The game checks for finished files every eight seconds. Set `SDLPOPMOD_IMPORT_DIR` before launch to import from another folder.
 
 ## License
 

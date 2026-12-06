@@ -9,6 +9,7 @@
 
 #if defined(SDLPOPMOD_ENABLED) && !defined(SDLPOPMOD_HOOK_PREVIEW)
 #include "common.h"
+#include "generated_sets.h"
 #include <SDL_image.h>
 #endif
 #include <SDL_image.h>
@@ -415,6 +416,7 @@ static int ui_is_active_entry(const DbModBrowseEntry *entry) {
     return strcmp(entry->id, g_ui.active_mod_id) == 0;
 }
 
+#if !defined(SDLPOPMOD_ENABLED) || defined(SDLPOPMOD_HOOK_PREVIEW)
 static int ui_prepend_original_entry(DbModBrowseEntry **mods, int *count) {
     DbModBrowseEntry *extended;
 
@@ -447,6 +449,8 @@ static int ui_prepend_original_entry(DbModBrowseEntry **mods, int *count) {
     return 0;
 }
 
+#endif
+
 static int ui_reload_mods_ex(int preserve_selection) {
     DbModQuery query;
     DbModBrowseEntry *mods = NULL;
@@ -469,12 +473,14 @@ static int ui_reload_mods_ex(int preserve_selection) {
         ui_set_status("Failed to query local catalog.");
         return -1;
     }
+#if !defined(SDLPOPMOD_ENABLED) || defined(SDLPOPMOD_HOOK_PREVIEW)
     if (!g_ui.search[0] && ui_prepend_original_entry(&mods, &count) != 0) {
         db_free_browse_entries(mods, count);
         ui_set_status("Failed to build the menu list.");
         return -1;
     }
 
+#endif
     db_free_browse_entries(g_ui.mods, g_ui.mod_count);
     g_ui.mods = mods;
     g_ui.mod_count = count;
@@ -1326,6 +1332,131 @@ extern int menu_control_back;
 void process_additional_menu_input(void);
 void play_menu_sound(int sound_id);
 
+enum native_page { SETS_HOME, SETS_CATALOG, SET_DETAILS };
+enum home_action { ORIGINAL, CATALOG, LAST_LEVEL, LAST_CAMPAIGN, DIFFICULTY, NEW_LEVEL, NEW_CAMPAIGN };
+static const char *const difficulties[] = {"easy", "normal", "hard", "expert"};
+
+typedef struct {
+    enum native_page page;
+    enum home_action actions[7];
+    int count, row, difficulty, detail_scroll, detail_limit;
+    char error[128];
+} SetMenu;
+
+static void home_rows(SetMenu *menu) {
+    menu->actions[menu->count++] = ORIGINAL;
+    menu->actions[menu->count++] = CATALOG;
+    if (generated_set_exists(g_ui.callbacks.data_dir, GENERATED_LEVEL)) menu->actions[menu->count++] = LAST_LEVEL;
+    if (generated_set_exists(g_ui.callbacks.data_dir, GENERATED_CAMPAIGN)) menu->actions[menu->count++] = LAST_CAMPAIGN;
+    menu->actions[menu->count++] = DIFFICULTY;
+    menu->actions[menu->count++] = NEW_LEVEL;
+    menu->actions[menu->count++] = NEW_CAMPAIGN;
+    char *value = db_get_setting("generate.difficulty");
+    menu->difficulty = 1;
+    for (int i = 0; value && i < 4; ++i)
+        if (!strcmp(value, difficulties[i])) menu->difficulty = i;
+    free(value);
+}
+
+static const char *home_input(SetMenu *menu, SDL_Scancode key, int *regenerated) {
+    enum home_action action = menu->actions[menu->row];
+    if (key == SDL_SCANCODE_ESCAPE) g_ui.running = 0;
+    else if (key == SDL_SCANCODE_UP && menu->row > 0) --menu->row;
+    else if (key == SDL_SCANCODE_DOWN && menu->row + 1 < menu->count) ++menu->row;
+    else if (action == DIFFICULTY && (key == SDL_SCANCODE_LEFT || key == SDL_SCANCODE_RIGHT || key == SDL_SCANCODE_RETURN)) {
+        menu->difficulty = (menu->difficulty + (key == SDL_SCANCODE_LEFT ? 3 : 1)) % 4;
+        db_set_setting("generate.difficulty", difficulties[menu->difficulty]);
+    } else if (key == SDL_SCANCODE_RETURN) {
+        if (action == CATALOG) menu->page = SETS_CATALOG;
+        else if (action == ORIGINAL) return SDLPOPMOD_ORIGINAL_ID;
+        else {
+            const char *id = action == LAST_LEVEL || action == NEW_LEVEL ? GENERATED_LEVEL : GENERATED_CAMPAIGN;
+            if (action == NEW_LEVEL || action == NEW_CAMPAIGN) {
+                if (!generate_set(g_ui.callbacks.data_dir, id, difficulties[menu->difficulty], menu->error, sizeof menu->error))
+                    return NULL;
+                *regenerated = 1;
+            }
+            return id;
+        }
+    }
+    return NULL;
+}
+
+static void menu_line(int y, const char *label, int color) {
+    rect_type r = {y, 14, y + 9, 306};
+    show_text_with_color(&r, halign_left, valign_top, label, color);
+}
+
+static void draw_home(const SetMenu *menu) {
+    static const char *const names[] = {"Original game", "Browse catalog", "Play last generated level",
+        "Play last generated campaign", "Difficulty", "Generate a level", "Generate a campaign"};
+    menu_line(10, "CUSTOM LEVELS", color_15_brightwhite);
+    const char *active = "Original game";
+    if (!strcmp(g_ui.active_mod_id, GENERATED_LEVEL)) active = "Generated level";
+    else if (!strcmp(g_ui.active_mod_id, GENERATED_CAMPAIGN)) active = "Generated campaign";
+    else if (g_ui.active_mod_id[0]) {
+        int i = ui_find_mod_index_by_id(g_ui.active_mod_id);
+        active = i >= 0 ? g_ui.mods[i].name : g_ui.active_mod_id;
+    }
+    char line[160];
+    snprintf(line, sizeof line, "Playing: %.50s", active);
+    menu_line(24, line, color_7_lightgray);
+    for (int i = 0; i < menu->count; ++i) {
+        enum home_action a = menu->actions[i];
+        snprintf(line, sizeof line, "%s %s%s%s", i == menu->row ? ">" : " ", names[a],
+                 a == DIFFICULTY ? ": " : "", a == DIFFICULTY ? difficulties[menu->difficulty] : "");
+        menu_line(43 + 15*i, line, i == menu->row ? color_14_brightyellow : color_7_lightgray);
+    }
+    menu_line(155, menu->error, color_14_brightyellow);
+    menu_line(180, "Enter: select    Arrows: change    Esc: back", color_7_lightgray);
+}
+
+/* Draw complete metadata in scrollable lines on the game's 320-pixel screen. */
+static void detail_text(SetMenu *menu, int *row, const char *text) {
+    while (text && *text) {
+        while (*text && isspace((unsigned char)*text)) ++text;
+        if (!*text) break;
+        size_t len = strcspn(text, "\r\n");
+        if (len > 44) {
+            len = 44;
+            while (len && !isspace((unsigned char)text[len])) --len;
+            if (!len) len = 44;
+        }
+        char line[45];
+        memcpy(line, text, len);
+        line[len] = 0;
+        int visible = (*row)++ - menu->detail_scroll;
+        if (visible >= 0 && visible < 12) menu_line(24 + visible * 11, line, color_7_lightgray);
+        text += len;
+    }
+}
+
+static void draw_details(SetMenu *menu, const DbModBrowseEntry *entry) {
+    int row = 0;
+    char stats[100];
+    menu_line(9, "LEVEL SET DETAILS", color_15_brightwhite);
+    detail_text(menu, &row, entry->name);
+    detail_text(menu, &row, entry->authors);
+    detail_text(menu, &row, entry->tags);
+    if (entry->creation_year) {
+        snprintf(stats, sizeof stats, "Year: %d", entry->creation_year);
+        detail_text(menu, &row, stats);
+    }
+    if (entry->enjoyment_score) {
+        snprintf(stats, sizeof stats, "Rating: %.2f", entry->enjoyment_score);
+        detail_text(menu, &row, stats);
+    }
+    if (entry->levels_changed) {
+        snprintf(stats, sizeof stats, "Changed levels: %d", entry->levels_changed);
+        detail_text(menu, &row, stats);
+    }
+    detail_text(menu, &row, entry->description);
+    menu->detail_limit = row > 12 ? row - 12 : 0;
+    menu_line(157, entry->is_downloaded == 2 ? "Installed" : g_ui.notice ? g_ui.status : "Available to download", color_15_brightwhite);
+    menu_line(173, "Enter: play/get    F2: screenshot    O: browser", color_14_brightyellow);
+    menu_line(184, "Up/Down: scroll    Esc: catalog", color_14_brightyellow);
+}
+
 static void ui_native_format_date(const char *iso8601, char out[16]) {
     if (!iso8601 || strlen(iso8601) < 10) {
         out[0] = '\0';
@@ -1497,7 +1628,7 @@ static void draw_preview(const DbModBrowseEntry *entry) {
     show_text_with_color(&footer, halign_center, valign_top, "Left/Right: screenshot    Esc: catalog", color_14_brightyellow);
 }
 
-static void ui_native_render(const char *dl_status) {
+static void ui_native_render(SetMenu *menu, const char *dl_status) {
     rect_type outer_rect    = {4,    5, 197, 315};
     rect_type title_rect    = {9,   12,  18, 308};
     rect_type status_rect   = {21,  12,  30, 308};
@@ -1515,17 +1646,28 @@ static void ui_native_render(const char *dl_status) {
     draw_rect_with_alpha(&screen_rect, color_0_black, 120);
     draw_rect(&outer_rect, color_0_black);
     draw_rect_contours(&outer_rect, color_8_darkgray);
+    if (menu->page == SETS_HOME) {
+        draw_home(menu);
+        textstate.ptr_font = saved_font;
+        return;
+    }
     if (g_ui.preview_index && g_ui.mod_count) {
         draw_preview(&g_ui.mods[g_ui.selected]);
         textstate.ptr_font = saved_font;
         return;
     }
-    show_text_with_color(&title_rect, halign_left, valign_top, "CUSTOM LEVELS", color_15_brightwhite);
+    if (menu->page == SET_DETAILS && g_ui.mod_count) {
+        draw_details(menu, &g_ui.mods[g_ui.selected]);
+        textstate.ptr_font = saved_font;
+        return;
+    }
+    show_text_with_color(&title_rect, halign_left, valign_top, "BROWSE CATALOG", color_15_brightwhite);
     show_text_with_color(&title_rect, halign_right, valign_top, sort_label(g_ui.sort), color_7_lightgray);
-    snprintf(status, sizeof(status), "%s | %s%s%s", g_ui.downloaded_only ? "Installed" : "All sets",
-             "Search: ", g_ui.search, g_ui.searching ? "_" : "");
+    snprintf(status, sizeof(status), "%d %s | Search: %s%s", g_ui.mod_count, g_ui.downloaded_only ? "installed" : "matching sets",
+             g_ui.search, g_ui.searching ? "_" : "");
     show_text_with_color(&status_rect, halign_left, valign_top, status, color_7_lightgray);
-    if (!g_ui.mod_count) show_text_with_color(&list_rect, halign_center, valign_top, "No matching sets", color_7_lightgray);
+    if (!g_ui.mod_count) show_text_with_color(&list_rect, halign_center, valign_top,
+        db_get_mod_count() ? "No matching sets" : "Enter: get catalog in browser", color_7_lightgray);
 
     for (i = 0; i < rows_per_page; ++i) {
         int mod_index = g_ui.scroll_row + i;
@@ -1545,19 +1687,21 @@ static void ui_native_render(const char *dl_status) {
     else snprintf(status, sizeof(status), "%s", g_ui.status);
     show_text_with_color(&notice_rect, halign_left, valign_top, status, color_7_lightgray);
     show_text_with_color(&controls_rect, halign_left, valign_top,
-                         "Enter: play/get   Left/Right: sort   Tab: filter", color_14_brightyellow);
+                         "Enter: details   Left/Right: sort   Tab: filter", color_14_brightyellow);
     show_text_with_color(&more_rect, halign_left, valign_top,
                          "F3: search   F2: screenshot   O: browser   Esc: back", color_14_brightyellow);
     textstate.ptr_font = saved_font;
 }
 
-const char *ui_run_native_menu(void) {
+const char *ui_run_native_menu(int *regenerated) {
     char *selected_mod = NULL;
     surface_type *saved_target_surface = current_target_surface;
     int saved_paused = is_paused;
     int saved_menu = is_menu_shown;
     const int rows_per_page = 7;
     char dl_status[64];
+    SetMenu menu = {0};
+    home_rows(&menu);
 
     dl_status[0] = '\0';
     current_target_surface = overlay_surface;
@@ -1623,6 +1767,8 @@ const char *ui_run_native_menu(void) {
                 switch (event.cbutton.button) {
                     case SDL_CONTROLLER_BUTTON_A: key = SDL_SCANCODE_RETURN; break;
                     case SDL_CONTROLLER_BUTTON_B: key = SDL_SCANCODE_ESCAPE; break;
+                    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: key = SDL_SCANCODE_F3; break;
+                    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: key = SDL_SCANCODE_O; break;
                     case SDL_CONTROLLER_BUTTON_X: key = SDL_SCANCODE_F2; break;
                     case SDL_CONTROLLER_BUTTON_Y: key = SDL_SCANCODE_TAB; break;
                     case SDL_CONTROLLER_BUTTON_DPAD_UP: key = SDL_SCANCODE_UP; break;
@@ -1632,6 +1778,11 @@ const char *ui_run_native_menu(void) {
                 }
             }
             DbModBrowseEntry *entry = g_ui.mod_count ? &g_ui.mods[g_ui.selected] : NULL;
+            if (menu.page == SETS_HOME) {
+                const char *id = home_input(&menu, key, regenerated);
+                if (id) { selected_mod = util_strdup(id); g_ui.running = 0; }
+                continue;
+            }
             if (g_ui.preview_index && entry) {
                 int index = g_ui.preview_index;
                 if (key == SDL_SCANCODE_O) open_selected_download();
@@ -1639,6 +1790,18 @@ const char *ui_run_native_menu(void) {
                 if (key == SDL_SCANCODE_LEFT && index > 1) --index;
                 if (key == SDL_SCANCODE_RIGHT && (index < entry->n_screenshots || (entry->n_screenshots < 0 && g_ui.preview))) ++index;
                 if (index != g_ui.preview_index) select_preview(entry, index);
+            } else if (menu.page == SET_DETAILS && entry) {
+                if (key == SDL_SCANCODE_ESCAPE) menu.page = SETS_CATALOG;
+                else if (key == SDL_SCANCODE_UP && menu.detail_scroll) --menu.detail_scroll;
+                else if (key == SDL_SCANCODE_DOWN && menu.detail_scroll < menu.detail_limit) ++menu.detail_scroll;
+                else if (key == SDL_SCANCODE_F2 && entry->n_screenshots) select_preview(entry, 1);
+                else if (key == SDL_SCANCODE_O) open_selected_download();
+                else if (key == SDL_SCANCODE_RETURN) {
+                    if (entry->is_downloaded == 2) {
+                        g_ui.play_requested = 1;
+                        g_ui.running = 0;
+                    } else ui_download_selected();
+                }
             } else if (key == SDL_SCANCODE_F3 || (g_ui.searching && (key == SDL_SCANCODE_ESCAPE || key == SDL_SCANCODE_RETURN))) {
                 g_ui.searching = !g_ui.searching;
                 if (g_ui.searching) SDL_StartTextInput(); else SDL_StopTextInput();
@@ -1647,7 +1810,7 @@ const char *ui_run_native_menu(void) {
                 while (n && ((unsigned char)g_ui.search[n] & 0xc0) == 0x80) --n;
                 g_ui.search[n] = 0;
                 ui_reload_mods();
-            } else if (key == SDL_SCANCODE_ESCAPE) g_ui.running = 0;
+            } else if (key == SDL_SCANCODE_ESCAPE) menu.page = SETS_HOME;
             else if (key == SDL_SCANCODE_TAB) {
                 g_ui.downloaded_only = !g_ui.downloaded_only;
                 ui_reload_mods();
@@ -1661,16 +1824,16 @@ const char *ui_run_native_menu(void) {
             } else if (entry && key == SDL_SCANCODE_F2) select_preview(entry, 1);
             else if (key == SDL_SCANCODE_O && !g_ui.searching) {
                 open_selected_download();
+            } else if (!entry && key == SDL_SCANCODE_RETURN && !db_get_mod_count()) {
+                open_selected_download();
             } else if (entry && key == SDL_SCANCODE_RETURN) {
-                if (entry->is_downloaded == 2 || ui_is_original_entry(entry)) {
-                    g_ui.play_requested = 1;
-                    g_ui.running = 0;
-                } else ui_download_selected();
+                menu.page = SET_DETAILS;
+                menu.detail_scroll = 0;
             }
         }
         ui_native_ensure_selection_visible(rows_per_page);
         if (g_ui.selected != previous_selection) ui_persist_selected_mod_id();
-        ui_native_render(dl_status);
+        ui_native_render(&menu, dl_status);
         update_screen();
         SDL_Delay(16);
     }
@@ -1689,7 +1852,7 @@ const char *ui_run_native_menu(void) {
     return selected_mod;
 }
 #else
-const char *ui_run_native_menu(void) {
+const char *ui_run_native_menu(int *regenerated) {
     return ui_run_browser(g_ui.window, g_ui.renderer);
 }
 #endif

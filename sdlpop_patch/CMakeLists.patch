@@ -148,7 +148,7 @@
  endif()
  
  set(SOURCE_FILES
-@@ -82,6 +150,18 @@
+@@ -82,6 +150,19 @@
          icon.rc
          )
  
@@ -162,12 +162,13 @@
 +        ${SDLPOPMOD_SOURCE_DIR}/saves.c
 +        ${SDLPOPMOD_SOURCE_DIR}/ini_manager.c
 +        ${SDLPOPMOD_SOURCE_DIR}/util.c)
++    include("${SDLPOPMOD_SOURCE_DIR}/gen/prince.cmake")
 +endif()
 +
  if (NOT(APPLE AND CREATE_BUNDLE))
      add_executable(prince ${SOURCE_FILES})
  else()
-@@ -115,26 +195,53 @@
+@@ -115,26 +196,53 @@
              ${CMAKE_SOURCE_DIR}/../SDLPoP.ini ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/prince.app/Contents/MacOS/SDLPoP.ini)
  endif()
  
