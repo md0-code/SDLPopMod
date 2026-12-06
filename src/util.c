@@ -537,7 +537,9 @@ int util_remove_tree(const char *path) {
     return remove_tree_recursive(path);
 }
 
-int util_move_children_up_if_single_root(const char *dir) {
+/* 1 when the folder held a single folder and its contents moved up, 0 when there was nothing to do. The single folder
+ * is renamed first, so a child of the same name (set/set/...) does not collide with it. */
+static int move_children_up_once(const char *dir) {
 #ifdef _WIN32
     HANDLE root;
     WIN32_FIND_DATAA entry;
@@ -599,6 +601,15 @@ int util_move_children_up_if_single_root(const char *dir) {
         free(single_path);
         return 0;
     }
+    {
+        char *staging = util_path_join(dir, ".sdlpopmod-unwrap");
+        if (!staging || MoveFileExA(single_path, staging, 0) == 0) {
+            free(staging);
+            goto cleanup;
+        }
+        free(single_path);
+        single_path = staging;
+    }
 
     sub_pattern = util_path_join(single_path, "*");
     if (!sub_pattern) {
@@ -631,7 +642,7 @@ int util_move_children_up_if_single_root(const char *dir) {
         goto cleanup;
     }
 
-    result = 0;
+    result = 1;
 
 cleanup:
     if (subdir != INVALID_HANDLE_VALUE) {
@@ -695,6 +706,17 @@ cleanup:
         free(single_path);
         return 0;
     }
+    {
+        char *staging = util_path_join(dir, ".sdlpopmod-unwrap");
+        if (!staging || rename(single_path, staging) != 0) {
+            free(staging);
+            free(single_name);
+            free(single_path);
+            return -1;
+        }
+        free(single_path);
+        single_path = staging;
+    }
 
     subdir = opendir(single_path);
     if (!subdir) {
@@ -724,7 +746,7 @@ cleanup:
         goto cleanup;
     }
 
-    result = 0;
+    result = 1;
 
 cleanup:
     if (subdir) {
@@ -736,6 +758,13 @@ cleanup:
     free(dst);
     return result;
 #endif
+}
+
+/* Archives often wrap the set in one or more folders (set/ or set/set/): unwrap them all. */
+int util_move_children_up_if_single_root(const char *dir) {
+    int result, depth = 0;
+    while ((result = move_children_up_once(dir)) == 1 && ++depth < 8) {}
+    return result < 0 ? -1 : 0;
 }
 
 char *util_shell_quote(const char *value) {

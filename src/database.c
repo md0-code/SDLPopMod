@@ -1026,15 +1026,6 @@ int db_record_mod_played(const char *mod_id, const char *played_at) {
     return ok ? 0 : -1;
 }
 
-int db_count_pending_downloads(void) {
-    int i, count = 0;
-    if (!g_open) return 0;
-    lock_acquire();
-    for (i = 0; i < g_levels_count; ++i) count += g_levels[i].is_downloaded != 2;
-    lock_release();
-    return count;
-}
-
 int db_query_pending_download_ids(char ***out_ids, int *out_count) {
     int i, count = 0, capacity = 16;
     char **ids;

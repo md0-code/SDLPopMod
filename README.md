@@ -25,7 +25,7 @@ Open **Custom Levels** from the pause menu. **Generate a level** starts a new le
 
 Choose **Browse catalog** to search with **F3**, sort with **Left/Right**, or filter installed sets with **Tab**. **Enter** opens a set's details. Scroll with **Up/Down**, use **F2** for screenshots, or press **Enter** again to install or play.
 
-When PoPOT asks for browser verification, automatic requests pause for 15 minutes. Choosing **Download** (Enter in a missing set's details) opens that ZIP in your browser. **O** opens the selected ZIP, the PNG in a screenshot preview, or `mods.xml` in an empty catalog. Keep the original filename in Downloads. The game checks for finished files every eight seconds. Set `SDLPOPMOD_IMPORT_DIR` before launch to import from another folder.
+A set downloads only when you choose it. When PoPOT asks for browser verification, **Download** (Enter in a missing set's details) opens that ZIP in your browser instead, and keeps doing so for 15 minutes. **O** opens the selected ZIP, the PNG in a screenshot preview, or `mods.xml` in an empty catalog. Keep the original filename in Downloads. The game checks for finished files every eight seconds. Set `SDLPOPMOD_IMPORT_DIR` before launch to import from another folder.
 
 ## License
 

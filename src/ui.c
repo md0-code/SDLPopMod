@@ -334,7 +334,7 @@ static void ui_set_status(const char *text) {
 }
 
 /*
- * Called from any thread (including background auto-download threads).
+ * Called from any thread (including the background catalog and import thread).
  * mod_id_or_null: non-NULL while a download is in progress, NULL when done.
  * When NULL is passed the mod list is scheduled for refresh so newly
  * downloaded mods appear automatically.
@@ -1683,7 +1683,7 @@ static void ui_native_render(SetMenu *menu, const char *dl_status) {
 
     if (dl_status && *dl_status) snprintf(status, sizeof(status), "Downloading %s", dl_status);
     else if (g_ui.notice) snprintf(status, sizeof(status), "%s", g_ui.status);
-    else if (sdlpopmod_download_paused()) snprintf(status, sizeof(status), "Automatic downloads paused.");
+    else if (sdlpopmod_download_paused()) snprintf(status, sizeof(status), "Downloads open in the browser.");
     else snprintf(status, sizeof(status), "%s", g_ui.status);
     show_text_with_color(&notice_rect, halign_left, valign_top, status, color_7_lightgray);
     show_text_with_color(&controls_rect, halign_left, valign_top,

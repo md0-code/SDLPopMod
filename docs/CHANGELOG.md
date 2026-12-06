@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (2026-12-06)
+
+- Level sets download only when chosen: the catalog no longer downloads every missing set in the background.
+- Level sets whose archive nests a folder of the same name (such as Journey In Mystery) install correctly.
+
 ## 0.3.0 (2026-12-06)
 
 - Generate and replay single levels in four difficulties and twelve-level campaigns.

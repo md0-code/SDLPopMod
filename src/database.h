@@ -59,7 +59,5 @@ int db_record_mod_played(const char *mod_id, const char *played_at);
  * of returned IDs.  Returns 0 on success, -1 on error.
  */
 int db_query_pending_download_ids(char ***out_ids, int *out_count);
-/* The number of catalog sets not yet fully downloaded. */
-int db_count_pending_downloads(void);
 
 #endif
