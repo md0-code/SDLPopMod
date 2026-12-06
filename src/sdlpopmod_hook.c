@@ -553,6 +553,115 @@ int sdlpopmod_install_catalog_set(const char *mod_id)
     return sdlpopmod_open_download_page(mod_id, 0) == 0 ? SDLPOPMOD_WAITING_FOR_BROWSER : -1;
 }
 
+/* ---------------------------------------------------------------------------
+ * Browser batch: an explicit player action. Each missing catalog set's ZIP goes to the desktop browser in turn,
+ * at least BATCH_GAP_SECONDS apart, and the next waits until the previous one was imported from the download folder.
+ * ---------------------------------------------------------------------------*/
+
+enum { BATCH_GAP_SECONDS = 15, BATCH_WAIT_SECONDS = 120, BATCH_MAX_MISSES = 3 };
+static SDL_SpinLock batch_lock;
+static struct { int running, stop, done, total, stalled; } batch;
+#ifdef NATIVE_WORKER
+static SDL_Thread *batch_worker;
+#endif
+
+static int batch_stopping(void) {
+    SDL_AtomicLock(&batch_lock);
+    int stop = batch.stop;
+    SDL_AtomicUnlock(&batch_lock);
+    return stop || SDLPOPMOD_CANCELLED();
+}
+
+/* -1 when stopped; 1 as soon as `id` (when given) is installed; 0 when the time ran out. */
+static int batch_wait(int seconds, const char *id) {
+    for (int i = 0; i < seconds * 4; ++i) {
+        if (batch_stopping()) return -1;
+        if (id && i % 4 == 0 && download_mod(id, g_state.data_dir, 0) == 0) return 1;
+        SDL_Delay(250);
+    }
+    return 0;
+}
+
+static int browser_batch_fn(void *unused) {
+    (void)unused;
+    char **ids = NULL;
+    int count = 0, misses = 0, stalled = 0;
+    time_t last_open = 0;
+    if (db_query_pending_download_ids(&ids, &count) == 0) {
+        SDL_AtomicLock(&batch_lock);
+        batch.total = count;
+        SDL_AtomicUnlock(&batch_lock);
+        ui_notify_auto_download(NULL);
+        for (int i = 0; i < count && !batch_stopping(); ++i) {
+            int got = download_mod(ids[i], g_state.data_dir, 0) == 0;
+            if (!got) {
+                long gap = (long)(last_open + BATCH_GAP_SECONDS - time(NULL));
+                if (gap > 0 && batch_wait((int)gap, NULL) < 0) break;
+                if (sdlpopmod_open_download_page(ids[i], 0) != 0) { stalled = 1; break; }
+                last_open = time(NULL);
+                got = batch_wait(BATCH_WAIT_SECONDS, ids[i]);
+                if (got < 0) break;
+            }
+            if (got) {
+                misses = 0;
+                SDL_AtomicLock(&batch_lock);
+                ++batch.done;
+                SDL_AtomicUnlock(&batch_lock);
+                ui_notify_auto_download(NULL);
+            } else if (++misses == BATCH_MAX_MISSES) {
+                stalled = 1;
+                break;
+            }
+        }
+        for (int i = 0; i < count; ++i) free(ids[i]);
+        free(ids);
+    }
+    SDL_AtomicLock(&batch_lock);
+    batch.running = 0;
+    batch.stalled = stalled;
+    SDL_AtomicUnlock(&batch_lock);
+    ui_notify_auto_download(NULL);
+    return 0;
+}
+
+int sdlpopmod_browser_batch_start(void) {
+    if (!g_state.initialized) return -1;
+    SDL_AtomicLock(&batch_lock);
+    int busy = batch.running;
+    if (!busy) memset(&batch, 0, sizeof batch), batch.running = 1;
+    SDL_AtomicUnlock(&batch_lock);
+    if (busy) return 0;
+#ifdef NATIVE_WORKER
+    if (batch_worker) SDL_WaitThread(batch_worker, NULL);
+    batch_worker = SDL_CreateThread(browser_batch_fn, "sdlpopmod_browser", NULL);
+    SDL_Thread *worker = batch_worker;
+#else
+    SDL_Thread *worker = SDL_CreateThread(browser_batch_fn, "sdlpopmod_browser", NULL);
+    if (worker) SDL_DetachThread(worker);
+#endif
+    if (worker) return 1;
+    SDL_AtomicLock(&batch_lock);
+    batch.running = 0;
+    SDL_AtomicUnlock(&batch_lock);
+    return -1;
+}
+
+void sdlpopmod_browser_batch_stop(void) {
+    SDL_AtomicLock(&batch_lock);
+    batch.stop = 1;
+    SDL_AtomicUnlock(&batch_lock);
+}
+
+int sdlpopmod_browser_batch_progress(int *done, int *total, int *stalled) {
+    SDL_AtomicLock(&batch_lock);
+    int running = batch.running;
+    if (done) *done = batch.done;
+    if (total) *total = batch.total;
+    if (stalled) *stalled = batch.stalled;
+    SDL_AtomicUnlock(&batch_lock);
+    return running;
+}
+
 static int cb_download_mod(const char *mod_id, void *userdata)
 {
     (void)userdata;
@@ -632,6 +741,9 @@ void sdlpopmod_shutdown(void) {
 #ifdef NATIVE_WORKER
     if (sync_worker) SDL_WaitThread(sync_worker, NULL);
     sync_worker = NULL;
+    sdlpopmod_browser_batch_stop();
+    if (batch_worker) SDL_WaitThread(batch_worker, NULL);
+    batch_worker = NULL;
 #endif
     db_close();
     saves_close();
